@@ -109,15 +109,41 @@ To check if the last offload was successful and delete the appropriate original 
 php bin/console app:process-offloaded-resources
 ```
 
-The processor divides the requested OAI-PMH period into daily UTC windows. It first
-harvests and verifies every window for a collection without changing ResourceSpace,
-and starts processing only after all pagination in all windows is demonstrably
-complete. If MediaHaven returns an empty HTTP 404 or an invalid end-of-pagination error,
+The processor divides the requested OAI-PMH period into daily UTC windows. It attempts
+every window for a collection, retaining individually readable records even when a
+later page or another window fails. If MediaHaven returns an empty HTTP 404 or an invalid end-of-pagination error,
 the affected window is divided into two gapless one-second-granularity windows and
-retried recursively. This avoids unreliable deep pagination for a large catch-up
-period without ever treating an incomplete harvest as complete. An OAI-PMH record is
+retried recursively. Both halves are attempted even when one fails. Records obtained
+before a pagination failure are retained alongside retry results; identical extracted
+records are deduplicated, while different assets, checksums and statuses remain visible.
+An unreadable record is logged and skipped without abandoning the remaining records.
+After harvesting, all retained records go through the normal processing checks, even
+if the collection's coverage is incomplete. An OAI-PMH record is
 linked to ResourceSpace only when both its numeric ResourceSpace ID and preservation
 MD5 match a checksum stored by this connector for that resource during upload.
+
+An incomplete harvest still logs the failed window, returns a non-zero exit code and
+disables missing-resource conclusions. It normally keeps `last_processed_timestamp`
+unchanged so unread periods are retried without blocking valid records elsewhere.
+The cursor may nevertheless advance when every outstanding connector upload is proven
+fully finalized. Before processing, the command takes a paginated ResourceSpace
+snapshot of pending uploads and previously uploaded resources still marked ready or
+failed. Never-uploaded validation failures are excluded. Completion evidence is recorded
+only after the archive ID/checksum/status checks and all required local operations have
+succeeded; kept originals are also checked against the current original's checksum.
+Afterwards, final status, collection, offload time, cleared errors and archive/download
+links are read back, and a second complete search must find no outstanding uploads.
+Missing records, unfinished archival, failed writes, changed uploads or incomplete
+ResourceSpace searches prevent this exception. The API failure remains visible even
+when the cursor advances. The cursor is bounded by the harvest's starting cutoff, so
+changes made during a long run remain eligible next time. Targeted repairs and dry runs
+never advance the global cursor.
+
+Run the offline regression checks (no external services or credentials are used):
+
+```bash
+php tests/process_offloaded_partial_harvest.php
+```
 
 For a manual run with live, timed progress information, use:
 

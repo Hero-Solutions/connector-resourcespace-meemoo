@@ -40,6 +40,9 @@ class ProcessOffloadedResourcesCommand extends Command
     private string $connectorUrl;
     private bool $processError = false;
     private bool $coverageError = false;
+    private bool $allExpectedUploadsFinalized = false;
+    private array $finalizedUploads = [];
+    private array $resourcesAwaitingFinalization = [];
     private ?int $resourceIdFilter = null;
     private ?DateTime $fromFilter = null;
     private ?DateTime $untilFilter = null;
@@ -146,6 +149,9 @@ class ProcessOffloadedResourcesCommand extends Command
         $this->md5VerifiedResourceIds = array();
         $this->resourceChecksumMismatches = array();
         $this->knownOffloadChecksumsByResource = null;
+        $this->allExpectedUploadsFinalized = false;
+        $this->finalizedUploads = [];
+        $this->resourcesAwaitingFinalization = [];
         $pendingProcessingGraceHours = $this->params->has('pending_processing_grace_hours')
             ? $this->params->get('pending_processing_grace_hours')
             : 48;
@@ -208,20 +214,35 @@ class ProcessOffloadedResourcesCommand extends Command
             $oaiFromTimestamp = min($cursorTimestamp, $rollingLookbackTimestamp);
 
             $oaiFromDateTime = new DateTime(DateTimeUtil::formatTimestampWithTimezone($oaiFromTimestamp));
+            // Bound both the harvest and its cursor before taking the upload snapshot.
+            // Changes during a long run must remain inside the next run's coverage.
+            $oaiUntilDateTime = new DateTime('now', new DateTimeZone('UTC'));
+            $expectedUploads = $this->snapshotOutstandingUploads($collections['values'], $collectionKey);
             $this->verboseLog('Processing OAI-PMH records since ' . $oaiFromDateTime->format(DATE_ATOM) . '.');
-            $this->processOaiPmhApi($collections['values'], $oaiFromDateTime);
+            $this->processOaiPmhApi($collections['values'], $oaiFromDateTime, $oaiUntilDateTime);
             if ($this->coverageError) {
                 echo 'WARNING: Pending ResourceSpace resources were not marked as missing because the meemoo check was incomplete.' . PHP_EOL;
+                $this->allExpectedUploadsFinalized = $this->verifyAllExpectedUploadsFinalized(
+                    $expectedUploads, $collections['values'], $collectionKey
+                );
             } else {
                 $this->verboseLog('Checking ResourceSpace resources that are still pending.');
                 $this->processMissingResources($collections['values'], $collectionKey);
             }
 
             if ($this->shouldAdvanceLastProcessedTimestamp()) {
-                $timestamp = time();
+                $timestamp = $oaiUntilDateTime->getTimestamp();
                 $file = fopen($lastProcessedTimestampFile, "w") or die("Unable to open file containing last processed timestamp ('" . $lastProcessedTimestampFile . "').");
                 fwrite($file, $timestamp);
                 fclose($file);
+                if ($this->coverageError) {
+                    echo 'WARNING: The processing cursor was advanced to ' . $oaiUntilDateTime->format(DATE_ATOM)
+                        . ' despite the OAI-PMH error: all ' . count($expectedUploads)
+                        . ' outstanding uploads were fully verified in ResourceSpace. The API error remains logged.' . PHP_EOL;
+                }
+            } elseif ($this->coverageError) {
+                echo 'WARNING: The processing cursor was not advanced because OAI-PMH coverage is incomplete; '
+                    . 'successfully retrieved records were still processed and the missing periods will be retried.' . PHP_EOL;
             }
         }
 
@@ -231,8 +252,158 @@ class ProcessOffloadedResourcesCommand extends Command
     private function shouldAdvanceLastProcessedTimestamp(): bool
     {
         return !$this->dryRun
-            && !$this->coverageError
+            && (!$this->coverageError || $this->allExpectedUploadsFinalized)
             && $this->resourceIdFilter === null;
+    }
+
+    /**
+     * Snapshot unfinished uploads before processing changes their status. Ready/failed
+     * resources with neither a stored checksum nor an offload time were never uploaded
+     * and belong to the later upload phase (including rejected formats/metadata).
+     */
+    private function snapshotOutstandingUploads(array $collections, string $collectionKey): ?array
+    {
+        if (!$this->loadKnownOffloadChecksums()) {
+            return null;
+        }
+        $values = $this->offloadStatusField['values'];
+        $statusKey = $this->offloadStatusField['key'];
+        $pendingStatuses = [$values['offload_pending'], $values['offload_pending_but_keep_original']];
+        $filters = array_unique(array_merge($pendingStatuses, [
+            $values['offload'], $values['offload_but_keep_original'],
+            $values['offload_failed'], $values['offload_failed_but_keep_original'],
+            $values['offloaded_now_delete_original'],
+        ]));
+        $snapshot = [];
+        $seenIds = [];
+        try {
+            foreach ($collections as $collection) {
+                foreach ($filters as $status) {
+                    $search = urlencode('"' . $collectionKey . ':' . $collection . '" "' . $statusKey . ':' . $status . '"');
+                    $offset = 0;
+                    $total = null;
+                    do {
+                        $page = $this->resourceSpace->getResourcesChunk($search, $offset, 500);
+                        if (!is_array($page) || !isset($page['total'], $page['data'])
+                            || !ctype_digit((string) $page['total']) || !is_array($page['data'])
+                            || !array_is_list($page['data']) || count($page['data']) > 500
+                            || ($total !== null && $total !== (int) $page['total'])) {
+                            throw new \RuntimeException('Incomplete or changing ResourceSpace search for ' . $collection . ' / ' . $status . '.');
+                        }
+                        $total = (int) $page['total'];
+                        $rows = $page['data'];
+                        if (($rows === [] && $offset < $total) || $offset + count($rows) > $total) {
+                            throw new \RuntimeException('ResourceSpace search count does not match its rows.');
+                        }
+                        foreach ($rows as $row) {
+                            $id = is_array($row) ? (string) ($row['ref'] ?? '') : '';
+                            if (!ctype_digit($id) || (int) $id < 1 || isset($seenIds[$id])) {
+                                throw new \RuntimeException('ResourceSpace returned an invalid or repeated resource ID.');
+                            }
+                            $seenIds[$id] = true;
+                            $readFailed = false;
+                            $raw = $this->resourceSpace->getRawResourceFieldData($id, $readFailed);
+                            if ($readFailed || !is_array($raw) || $raw === []) {
+                                throw new \RuntimeException('Could not read outstanding resource ' . $id . '.');
+                            }
+                            $metadata = $this->resourceSpace->getResourceFieldDataAsAssocArray($raw);
+                            if (($metadata[$collectionKey] ?? '') !== $collection || ($metadata[$statusKey] ?? '') !== $status) {
+                                throw new \RuntimeException('Resource ' . $id . ' changed during the outstanding-upload search.');
+                            }
+                            $offloadTime = trim((string) ($metadata[$this->resourceSpaceMetadataFields['offload_timestamp_resource']] ?? ''));
+                            if (!in_array($status, $pendingStatuses, true)
+                                && empty($this->knownOffloadChecksumsByResource[$id]) && $offloadTime === '') {
+                                continue;
+                            }
+                            $keepOriginal = in_array($status, [
+                                $values['offload_but_keep_original'], $values['offload_pending_but_keep_original'],
+                                $values['offload_failed_but_keep_original'],
+                            ], true);
+                            $snapshot[$id] = [
+                                'collection' => $collection,
+                                'filename' => $metadata['originalfilename'] ?? '',
+                                'offload_time' => $offloadTime,
+                                'final_status' => $values[$keepOriginal ? 'offloaded_but_keep_original' : 'offloaded'],
+                            ];
+                        }
+                        $offset += count($rows);
+                    } while ($offset < $total);
+                }
+            }
+        } catch (\Throwable $e) {
+            echo 'WARNING: Cannot prove all outstanding uploads are accounted for: ' . $e->getMessage()
+                . ' Cursor advancement will require complete OAI-PMH coverage.' . PHP_EOL;
+            return null;
+        }
+        $this->verboseLog('Found ' . count($snapshot) . ' outstanding uploads in a complete ResourceSpace search.');
+        return $snapshot;
+    }
+
+    private function verifyAllExpectedUploadsFinalized(?array $expected, array $collections, string $collectionKey): bool
+    {
+        if ($this->dryRun || $this->resourceIdFilter !== null || $expected === null) {
+            return false;
+        }
+        if ($this->resourcesAwaitingFinalization !== []) {
+            echo 'WARNING: Cannot advance the processing cursor: ' . count($this->resourcesAwaitingFinalization)
+                . ' retrieved resources did not complete local finalization.' . PHP_EOL;
+            return false;
+        }
+        foreach ($expected as $id => $upload) {
+            $evidence = $this->finalizedUploads[$id] ?? null;
+            if ($evidence === null || $upload['filename'] === '' || $upload['offload_time'] === ''
+                || $evidence['collection'] !== $upload['collection']
+                || $evidence['source_filename'] !== $upload['filename']
+                || $evidence['offload_time'] !== $upload['offload_time']) {
+                echo 'WARNING: Cannot advance the processing cursor: upload ' . $id
+                    . ' was not fully finalized with its expected file and offload time.' . PHP_EOL;
+                return false;
+            }
+            $readFailed = false;
+            $raw = $this->resourceSpace->getRawResourceFieldData($id, $readFailed);
+            if ($readFailed || !is_array($raw) || $raw === []) {
+                echo 'WARNING: Cannot verify final ResourceSpace state for upload ' . $id . '.' . PHP_EOL;
+                return false;
+            }
+            $metadata = $this->resourceSpace->getResourceFieldDataAsAssocArray($raw);
+            if (($metadata[$this->offloadStatusField['key']] ?? '') !== $upload['final_status']
+                || ($metadata[$collectionKey] ?? '') !== $upload['collection']
+                || trim((string) ($metadata[$this->resourceSpaceMetadataFields['offload_timestamp_resource']] ?? '')) !== $upload['offload_time']
+                || trim((string) ($metadata[$this->resourceSpaceMetadataFields['offload_error']] ?? '')) !== ''
+                || !$this->containsUrl((string) ($metadata[$this->resourceSpaceMetadataFields['meemoo_asset_url']] ?? ''), $evidence['asset_url'])
+                || !$this->containsUrl((string) ($metadata[$this->resourceSpaceMetadataFields['meemoo_image_url']] ?? ''), $evidence['image_url'])) {
+                echo 'WARNING: Final ResourceSpace state for upload ' . $id . ' is incomplete or changed; cursor retained.' . PHP_EOL;
+                return false;
+            }
+            $filename = (string) ($metadata['originalfilename'] ?? '');
+            $replaced = $this->deleteOriginals
+                && $upload['final_status'] === $this->offloadStatusField['values']['offloaded'];
+            if ($replaced) {
+                // The normal replacement path verified both the original archive MD5
+                // and the downloaded replacement bytes before the final status write.
+                if (!$evidence['original_verified'] || !$this->resourceSpace->isReplacementFilename($id, $filename)) {
+                    echo 'WARNING: Cannot verify replacement completion for upload ' . $id . '; cursor retained.' . PHP_EOL;
+                    return false;
+                }
+            } else {
+                // Kept originals must still be the expected version at the final check.
+                $extension = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
+                $md5 = $extension === '' ? null : $this->resourceSpace->getOriginalFileMd5($id, $extension);
+                if ($filename !== $upload['filename'] || $md5 === null || !hash_equals($evidence['archive_md5'], $md5)) {
+                    echo 'WARNING: Cannot verify the current file version for finalized upload ' . $id . '; cursor retained.' . PHP_EOL;
+                    return false;
+                }
+            }
+        }
+        // Catch new uploads or status changes during the run; an empty list alone
+        // would not prove that the original snapshot was successfully finalized.
+        $remaining = $this->snapshotOutstandingUploads($collections, $collectionKey);
+        if ($remaining === null || $remaining !== []) {
+            echo 'WARNING: Outstanding uploads remain or could not be checked completely; processing cursor retained.' . PHP_EOL;
+            return false;
+        }
+        echo 'INFO: All ' . count($expected) . ' expected uploads are fully finalized; no outstanding uploads remain.' . PHP_EOL;
+        return true;
     }
 
     private function processOaiPmhApi($collections, DateTime $from, ?DateTime $until = null): void
@@ -257,7 +428,6 @@ class ProcessOffloadedResourcesCommand extends Command
         }
 
         foreach($collections as $collection) {
-            $recordCount = 0;
             $harvestedRecords = [];
             $collectionHarvestComplete = true;
 
@@ -280,42 +450,36 @@ class ProcessOffloadedResourcesCommand extends Command
                 echo 'OAI-PMH error (3) at collection ' . $collection . ': ' . $e . PHP_EOL;
                 $this->processError = true;
                 $this->coverageError = true;
-                $collectionHarvestComplete = false;
-            }
-
-            if ($collectionHarvestComplete) {
-                foreach ($harvestWindows as [$windowFrom, $windowUntil]) {
-                    $windowResult = $this->harvestOaiPmhWindow(
-                        $oaiPmhEndpoint,
-                        $collection,
-                        $windowFrom,
-                        $windowUntil,
-                        $oaiPmhApi,
-                        $archiveMd5Xpath,
-                        $oaiGranularity
-                    );
-                    if ($windowResult === null) {
-                        $collectionHarvestComplete = false;
-                        break;
-                    }
-
-                    $recordCount += $windowResult['record_count'];
-                    foreach ($windowResult['records'] as $harvestedRecord) {
-                        $harvestedRecords[] = $harvestedRecord;
-                    }
-                }
-            }
-
-            if (!$collectionHarvestComplete) {
-                if ($recordCount > 0) {
-                    echo 'ERROR: Discarding ' . $recordCount . ' partially harvested OAI-PMH records for '
-                        . $collection . '; no ResourceSpace resources were changed from this incomplete harvest.' . PHP_EOL;
-                }
                 continue;
             }
 
-            $this->verboseLog('Finished OAI-PMH harvest for ' . $collection . ' (' . $recordCount
-                . ' records across ' . count($harvestWindows) . ' daily windows).');
+            foreach ($harvestWindows as [$windowFrom, $windowUntil]) {
+                $windowResult = $this->harvestOaiPmhWindow(
+                    $oaiPmhEndpoint,
+                    $collection,
+                    $windowFrom,
+                    $windowUntil,
+                    $oaiPmhApi,
+                    $archiveMd5Xpath,
+                    $oaiGranularity
+                );
+                if (!$windowResult['complete']) {
+                    $collectionHarvestComplete = false;
+                }
+                // Keep records from partial responses as well as later healthy windows.
+                // Keys include the complete extracted record, so retries are deduplicated
+                // without hiding another asset, checksum or archive status for the same ID.
+                $harvestedRecords += $windowResult['records'];
+            }
+
+            if (!$collectionHarvestComplete) {
+                echo 'WARNING: OAI-PMH harvest for ' . $collection . ' is incomplete; continuing with '
+                    . count($harvestedRecords) . ' distinct retrieved resource records using the normal ID/MD5 checks.' . PHP_EOL;
+            } else {
+                $this->verboseLog('Finished OAI-PMH harvest for ' . $collection . ' (' . count($harvestedRecords)
+                    . ' distinct resource records across ' . count($harvestWindows) . ' daily windows).');
+            }
+
             if (!$this->loadKnownOffloadChecksums()) {
                 return;
             }
@@ -354,6 +518,7 @@ class ProcessOffloadedResourcesCommand extends Command
         return $windows;
     }
 
+    /** @return array{records: array<string, array>, complete: bool} */
     private function harvestOaiPmhWindow(
         Endpoint $oaiPmhEndpoint,
         string $collection,
@@ -362,11 +527,12 @@ class ProcessOffloadedResourcesCommand extends Command
         array $oaiPmhApi,
         string $archiveMd5Xpath,
         string $oaiGranularity
-    ): ?array {
+    ): array {
         $recordCount = 0;
         $records = null;
         $harvestedRecords = [];
         $harvestComplete = false;
+        $invalidRecordCount = 0;
         $windowLabel = $from->format('Y-m-d\TH:i:s\Z') . ' until ' . $until->format('Y-m-d\TH:i:s\Z');
 
         try {
@@ -380,43 +546,51 @@ class ProcessOffloadedResourcesCommand extends Command
                         . ' in window ' . $windowLabel . '.');
                 }
 
-                if (!isset($record->metadata)) {
-                    // Deleted OAI-PMH records legitimately have a header without metadata and
-                    // cannot be linked to ResourceSpace.
-                    if (isset($record->header['status']) && (string) $record->header['status'] === 'deleted') {
-                        continue;
+                try {
+                    if (!isset($record->metadata)) {
+                        // Deleted OAI-PMH records legitimately have a header without metadata and
+                        // cannot be linked to ResourceSpace.
+                        if (isset($record->header['status']) && (string) $record->header['status'] === 'deleted') {
+                            continue;
+                        }
+                        throw new \UnexpectedValueException(
+                            'OAI-PMH record ' . $recordCount . ' for ' . $collection . ' has no metadata.'
+                        );
                     }
-                    throw new \UnexpectedValueException(
-                        'OAI-PMH record ' . $recordCount . ' for ' . $collection . ' has no metadata.'
-                    );
-                }
-                if (!isset($record->header->identifier) || trim((string) $record->header->identifier) === '') {
-                    throw new \UnexpectedValueException(
-                        'OAI-PMH record ' . $recordCount . ' for ' . $collection . ' has no identifier.'
-                    );
-                }
+                    if (!isset($record->header->identifier) || trim((string) $record->header->identifier) === '') {
+                        throw new \UnexpectedValueException(
+                            'OAI-PMH record ' . $recordCount . ' for ' . $collection . ' has no identifier.'
+                        );
+                    }
 
-                $metadata = $record->metadata->children($oaiPmhApi['namespace'], true);
-                foreach ($this->extractHarvestedRecords(
-                    $collection,
-                    (string) $record->header->identifier,
-                    $metadata,
-                    $oaiPmhApi['resource_data_xpath'] . '/' . $oaiPmhApi['resourcespace_id'],
-                    $oaiPmhApi['media_id_xpath'],
-                    $oaiPmhApi['archive_status_xpath'],
-                    $archiveMd5Xpath
-                ) as $harvestedRecord) {
-                    $harvestedRecords[] = $harvestedRecord;
+                    $metadata = $record->metadata->children($oaiPmhApi['namespace'], true);
+                    foreach ($this->extractHarvestedRecords(
+                        $collection,
+                        (string) $record->header->identifier,
+                        $metadata,
+                        $oaiPmhApi['resource_data_xpath'] . '/' . $oaiPmhApi['resourcespace_id'],
+                        $oaiPmhApi['media_id_xpath'],
+                        $oaiPmhApi['archive_status_xpath'],
+                        $archiveMd5Xpath
+                    ) as $harvestedRecord) {
+                        $harvestedRecords[] = $harvestedRecord;
+                    }
+                } catch (\Throwable $e) {
+                    echo 'ERROR: Invalid OAI-PMH record ' . $recordCount . ' for ' . $collection
+                        . ' in window ' . $windowLabel . ': ' . $e->getMessage()
+                        . ' Continuing with the remaining records.' . PHP_EOL;
+                    $invalidRecordCount++;
+                    $this->processError = true;
                 }
             }
 
-            $harvestComplete = $this->validateCompletedHarvest($collection, $records, $recordCount);
+            $harvestComplete = $this->validateCompletedHarvest($collection, $records, $recordCount)
+                && $invalidRecordCount === 0;
         }
         catch(OaipmhException $e) {
             if($e->getOaiErrorCode() == 'noRecordsMatch' && $recordCount === 0) {
                 $harvestComplete = true;
             } elseif ($recordCount > 0 && in_array($e->getOaiErrorCode(), ['noRecordsMatch', 'badResumptionToken'], true)) {
-                unset($harvestedRecords);
                 return $this->retryHarvestAsSmallerWindows(
                     $oaiPmhEndpoint,
                     $collection,
@@ -426,7 +600,8 @@ class ProcessOffloadedResourcesCommand extends Command
                     $archiveMd5Xpath,
                     $oaiGranularity,
                     $recordCount,
-                    $records
+                    $records,
+                    $harvestedRecords
                 );
             } else {
                 echo 'OAI-PMH error (1) at collection ' . $collection . ' for window '
@@ -437,7 +612,6 @@ class ProcessOffloadedResourcesCommand extends Command
         }
         catch(HttpException $e) {
             if($this->isNoRecordsHttpException($e)) {
-                unset($harvestedRecords);
                 return $this->retryHarvestAsSmallerWindows(
                     $oaiPmhEndpoint,
                     $collection,
@@ -447,7 +621,8 @@ class ProcessOffloadedResourcesCommand extends Command
                     $archiveMd5Xpath,
                     $oaiGranularity,
                     $recordCount,
-                    $records
+                    $records,
+                    $harvestedRecords
                 );
             } else {
                 echo 'OAI-PMH error (2) at collection ' . $collection . ' for window '
@@ -464,19 +639,28 @@ class ProcessOffloadedResourcesCommand extends Command
         }
 
         if (!$harvestComplete) {
-            if ($recordCount > 0) {
-                echo 'ERROR: Discarding ' . $recordCount . ' partially harvested OAI-PMH records for '
-                    . $collection . ' in window ' . $windowLabel . '.' . PHP_EOL;
-            }
-            return null;
+            $this->processError = true;
+            $this->coverageError = true;
+            echo 'WARNING: Incomplete OAI-PMH window for ' . $collection . ' (' . $windowLabel . '); retaining '
+                . count($harvestedRecords) . ' retrieved resource records and continuing with later windows.' . PHP_EOL;
+        } else {
+            $this->verboseLog('Finished OAI-PMH window for ' . $collection . ' (' . $recordCount
+                . ' records, ' . $windowLabel . ').');
         }
 
-        $this->verboseLog('Finished OAI-PMH window for ' . $collection . ' (' . $recordCount
-            . ' records, ' . $windowLabel . ').');
+        return $this->createHarvestResult($harvestedRecords, $harvestComplete);
+    }
 
+    /** @return array{records: array<string, array>, complete: bool} */
+    private function createHarvestResult(array $records, bool $complete): array
+    {
+        $uniqueRecords = [];
+        foreach ($records as $record) {
+            $uniqueRecords[hash('sha256', serialize($record))] = $record;
+        }
         return [
-            'record_count' => $recordCount,
-            'records' => $harvestedRecords,
+            'records' => $uniqueRecords,
+            'complete' => $complete,
         ];
     }
 
@@ -489,15 +673,16 @@ class ProcessOffloadedResourcesCommand extends Command
         string $archiveMd5Xpath,
         string $oaiGranularity,
         int $partialRecordCount,
-        ?RecordIteratorInterface $records
-    ): ?array {
+        ?RecordIteratorInterface $records,
+        array $partialHarvestedRecords
+    ): array {
         if ($oaiGranularity !== Granularity::DATE_AND_TIME || $from >= $until) {
             echo 'ERROR: OAI-PMH could not complete window ' . $from->format('Y-m-d\TH:i:s\Z')
                 . ' until ' . $until->format('Y-m-d\TH:i:s\Z') . ' for ' . $collection
                 . ' and the window cannot be split any further.' . PHP_EOL;
             $this->processError = true;
             $this->coverageError = true;
-            return null;
+            return $this->createHarvestResult($partialHarvestedRecords, false);
         }
 
         // getTotalRecordCount() lazily starts the first request when no record was retrieved.
@@ -525,10 +710,7 @@ class ProcessOffloadedResourcesCommand extends Command
             $archiveMd5Xpath,
             $oaiGranularity
         );
-        if ($leftResult === null) {
-            return null;
-        }
-
+        // A failed left half must not prevent checking the independent right half.
         $rightResult = $this->harvestOaiPmhWindow(
             $oaiPmhEndpoint,
             $collection,
@@ -538,13 +720,10 @@ class ProcessOffloadedResourcesCommand extends Command
             $archiveMd5Xpath,
             $oaiGranularity
         );
-        if ($rightResult === null) {
-            return null;
-        }
-
+        $partialResult = $this->createHarvestResult($partialHarvestedRecords, false);
         return [
-            'record_count' => $leftResult['record_count'] + $rightResult['record_count'],
-            'records' => array_merge($leftResult['records'], $rightResult['records']),
+            'records' => $partialResult['records'] + $leftResult['records'] + $rightResult['records'],
+            'complete' => $leftResult['complete'] && $rightResult['complete'],
         ];
     }
 
@@ -726,6 +905,7 @@ class ProcessOffloadedResourcesCommand extends Command
                     if (!in_array($resourceId, $this->resourcesProcessed, true)) {
                         $this->resourcesProcessed[] = $resourceId;
                     }
+                    $this->resourcesAwaitingFinalization[$resourceId] = true;
 
                     $imageUrl = empty($mediaId)
                         ? null
@@ -760,6 +940,7 @@ class ProcessOffloadedResourcesCommand extends Command
                         $updatedAssetUrl = false;
                         $updatedImageUrl = false;
                         $updatedStatus = false;
+                        $originalVerified = false;
 
                         if (!empty($resourceMetadata[$statusKey])) {
                             $existingAssetUrl = $resourceMetadata[$this->resourceSpaceMetadataFields['meemoo_asset_url']] ?? '';
@@ -800,29 +981,31 @@ class ProcessOffloadedResourcesCommand extends Command
                                 return;
                             }
 
+                            $finalizationStatuses = array_intersect_key($this->offloadStatusField['values'], array_flip([
+                                'offload', 'offload_pending', 'offload_failed',
+                                'offload_but_keep_original', 'offload_pending_but_keep_original', 'offload_failed_but_keep_original',
+                            ]));
+                            if (!$this->dryRun && in_array($resourceMetadata[$statusKey], $finalizationStatuses, true)
+                                && !$this->resourceSpace->isReplacementFilename($resourceId, $resourceMetadata['originalfilename'] ?? null)) {
+                                // This applies to kept originals too: a completed older file
+                                // version must never finalize the current upload of the same ID.
+                                $safetyError = $this->getReplacementSafetyError(
+                                    $resourceId, $resourceMetadata['originalfilename'] ?? null, $archivedMd5
+                                );
+                                if ($safetyError !== null) {
+                                    $this->failResourceProcessing($resourceId, $safetyError,
+                                        $resourceMetadata[$this->resourceSpaceMetadataFields['offload_error']] ?? '');
+                                    return;
+                                }
+                                $originalVerified = true;
+                            }
+
                             if ($resourceMetadata[$statusKey] == $this->offloadStatusField['values']['offload']
                                 || $resourceMetadata[$statusKey] == $this->offloadStatusField['values']['offload_pending']
                                 || $resourceMetadata[$statusKey] == $this->offloadStatusField['values']['offload_failed']) {
                                 $updatedStatus = true;
                                 if(!$this->dryRun) {
                                     if ($this->deleteOriginals) {
-                                        $originalFilename = $resourceMetadata['originalfilename'] ?? null;
-                                        if (!$this->resourceSpace->isReplacementFilename($resourceId, $originalFilename)) {
-                                            $replacementSafetyError = $this->getReplacementSafetyError(
-                                                $resourceId,
-                                                $originalFilename,
-                                                $archivedMd5
-                                            );
-                                            if ($replacementSafetyError !== null) {
-                                                $this->failResourceProcessing(
-                                                    $resourceId,
-                                                    $replacementSafetyError,
-                                                    $resourceMetadata[$this->resourceSpaceMetadataFields['offload_error']] ?? ''
-                                                );
-                                                return;
-                                            }
-                                        }
-
                                         $result = $this->resourceSpace->replaceOriginal($resourceId, $resourceMetadata['originalfilename'] ?? null, $this->entityManager);
                                         $replaceMessage = is_string($result['message'] ?? null)
                                             ? $result['message']
@@ -872,6 +1055,29 @@ class ProcessOffloadedResourcesCommand extends Command
                                         return;
                                     }
                                 }
+                            }
+                        }
+                        if (!$this->dryRun && ($updatedStatus || (
+                            in_array($resourceMetadata[$statusKey] ?? '', [
+                                $this->offloadStatusField['values']['offloaded'],
+                                $this->offloadStatusField['values']['offloaded_but_keep_original'],
+                            ], true)
+                            && empty($resourceMetadata[$this->resourceSpaceMetadataFields['offload_error']])
+                        ))) {
+                            unset($this->resourcesAwaitingFinalization[$resourceId]);
+                            if ($updatedStatus) {
+                                // Unlike resourcesProcessed, this is written only after every
+                                // required local step succeeded. Keep the evidence for the file
+                                // we actually finalized when other archive versions occur later.
+                                $this->finalizedUploads[$resourceId] = [
+                                    'collection' => $collection,
+                                    'archive_md5' => $archivedMd5,
+                                    'asset_url' => $assetUrl,
+                                    'image_url' => $imageUrl,
+                                    'source_filename' => $resourceMetadata['originalfilename'] ?? '',
+                                    'offload_time' => trim((string) ($resourceMetadata[$this->resourceSpaceMetadataFields['offload_timestamp_resource']] ?? '')),
+                                    'original_verified' => $originalVerified,
+                                ];
                             }
                         }
                         if ($this->verbose) {
