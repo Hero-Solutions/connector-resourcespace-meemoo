@@ -5,15 +5,15 @@
 The connector requires the following components (specific installation instructions are written for a Windows computer):
 
 * Access to a ResourceSpace instance
-* PHP >= 7.1, you can find the current latest version of PHP for Windows (7.4) [here](https://windows.php.net/downloads/releases/php-7.4.11-Win32-vc15-x64.zip), available on the [download page](https://windows.php.net/download) of php.net.
+* PHP >= 8.2; see [PHP for Windows](https://windows.php.net/download).
 * PHP openssl and ssh2 extensions
 * A MySQL or MariaDB server
-* Symfony 4.4, you can download the Windows installer [here](https://getcomposer.org/Composer-Setup.exe), available on the [download page](https://getcomposer.org/download) of getcomposer.org.
+* [Composer](https://getcomposer.org/download) to install the locked PHP dependencies, including Symfony 7.4.
 * [Git Bash](https://git-scm.com/downloads), or an alternative Git command line tool for non-Windows users.
 
 ## Preparation
 
-You need to provide a database to use with the connector, this is used to store MD5 file checksums to prevent duplicate offloads, export jobs with their status and download URL's with their expiry date.
+You need to provide a database to use with the connector. It stores full-file MD5 checksums to prevent duplicate offloads and identify archived uploads, and export jobs with their status and download URLs with their expiry date.
 Two tables must be present in this database, called 'file_checksums' and 'exports', according to the following schema:
 ```
 CREATE TABLE `file_checksums` (
@@ -130,7 +130,7 @@ fully finalized. Before processing, the command takes a paginated ResourceSpace
 snapshot of pending uploads and previously uploaded resources still marked ready or
 failed. Never-uploaded validation failures are excluded. Completion evidence is recorded
 only after the archive ID/checksum/status checks and all required local operations have
-succeeded; kept originals are also checked against the current original's checksum.
+succeeded. Original file contents are not compared again during finalization.
 Afterwards, final status, collection, offload time, cleared errors and archive/download
 links are read back, and a second complete search must find no outstanding uploads.
 Missing records, unfinished archival, failed writes, changed uploads or incomplete
@@ -139,11 +139,41 @@ when the cursor advances. The cursor is bounded by the harvest's starting cutoff
 changes made during a long run remain eligible next time. Targeted repairs and dry runs
 never advance the global cursor.
 
+### Upload verification and user responsibility
+
+The connector records the full-file MD5 of the exact file uploaded to meemoo, linked
+to its ResourceSpace resource ID. The OAI-PMH preservation MD5 must match an uploaded
+checksum for that same resource before the record is linked or finalized. The archive
+must also report completion before normal offload finalization proceeds. Missing,
+invalid, unknown or other-resource MD5s still prevent finalization.
+
+The current ResourceSpace original is not downloaded again to compare its MD5 or pixels
+before replacement. This also applies to historical uploads, kept originals, the final
+cursor check, and `Offloaded now delete original`. Licence or credit edits that rewrite
+embedded metadata therefore do not prevent a correctly archived upload from completing.
+
+**Users are responsible for not replacing or changing the actual file contents between
+upload and offload completion.** The connector does not detect such changes. If several
+upload MD5s are stored for a resource, any matching completed archived version can
+finalize it; it does not prove that this is the latest version still in ResourceSpace.
+This tradeoff was explicitly accepted by the operator. The expected filename, offload
+time, final status, links and successful replacement are still checked where required.
+
+This verification needs no pixel fingerprint, Imagick dependency or database migration.
+The existing extension allowlist is unchanged; hashing uploaded bytes introduces no
+image-decoder restrictions on TIFF bit depth or BigTIFF containers. Verification of the
+small replacement image itself remains in place.
+
 Run the offline regression checks (no external services or credentials are used):
 
 ```bash
 php tests/process_offloaded_partial_harvest.php
+php tests/offload_upload_verification.php
 ```
+
+The upload/persistence test additionally requires PHP's `sqlite3` extension. Both tests
+use fake ResourceSpace/OAI/FTP boundaries and local data only; they do not load live
+connector configuration or credentials.
 
 For a manual run with live, timed progress information, use:
 

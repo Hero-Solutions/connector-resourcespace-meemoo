@@ -80,7 +80,6 @@ namespace {
     {
         public array $metadata = [];
         public array $replaced = [];
-        public array $currentChecksums = [];
         public array $failedWrites = [];
         public array $ignoredWrites = [];
         public array $failedReads = [];
@@ -125,7 +124,7 @@ namespace {
 
         public function getOriginalFileMd5($id, string $extension, bool $requireValidImage = false): ?string
         {
-            return $this->currentChecksums[$id] ?? ARCHIVED_MD5;
+            throw new LogicException('The processor must not download the current original for comparison.');
         }
 
         public function replaceOriginal($id, $originalFilename, $entityManager): array
@@ -340,18 +339,17 @@ namespace {
         }
     };
 
-    $tests['archive MD5, current original MD5 and completion checks remain enforced'] = function (): void {
+    $tests['uploaded archive MD5 and completion checks remain enforced without comparing current bytes'] = function (): void {
         [$command, $rs] = fixtureCommand(['601', '602', '603', '604']);
-        $rs->currentChecksums['603'] = str_repeat('c', 32);
         $endpoint = new FixtureEndpoint(fn() => new FixtureRecords([
             record('601', 'completed', str_repeat('b', 32)), record('602', 'in_progress'),
             record('603'), record('604'),
         ], new HttpException('failure', 'HTTP 500', 500)));
         runHarvest($command, ['FOMU' => $endpoint], '2026-08-26 00:00:00', '2026-08-26 00:00:00');
-        check($rs->replaced === ['604'], 'Only a completed record with matching archive and original checksums may replace a file.');
+        check($rs->replaced === ['603', '604'], 'Completed records with matching upload MD5s must finalize without downloading current originals.');
         check($rs->metadata['601']['status'] === 'pending' && !isset($rs->metadata['601']['asset_url']), 'An unverified ID must never be linked.');
         check($rs->metadata['602']['status'] === 'pending', 'In-progress records must not be finalized.');
-        check($rs->metadata['603']['status'] === 'pending' && str_contains($rs->metadata['603']['error'], 'MD5 checksum'), 'Current-original mismatch must remain a specific error.');
+        check($rs->metadata['603']['status'] === 'offloaded', 'Current-original byte comparison is intentionally not required.');
     };
 
     $tests['deduplication retains different statuses and assets for the same resource'] = function (): void {
@@ -440,19 +438,16 @@ namespace {
         }
     };
 
-    $tests['kept originals require the current checksum even when an older version completed'] = function (): void {
+    $tests['kept originals accept archived upload history without checking the current version'] = function (): void {
         [$command, $rs] = fixtureCommand(['1301']);
         $rs->metadata['1301']['status'] = 'pending_keep';
         $currentMd5 = str_repeat('b', 32);
-        $rs->currentChecksums['1301'] = $currentMd5;
+        $rs->metadata['1301']['md5'] = $currentMd5;
         property($command, 'knownOffloadChecksumsByResource', ['1301' => [ARCHIVED_MD5 => true, $currentMd5 => true]]);
         $expected = snapshot($command);
         harvestWithGap($command, [record('1301')]);
-        check($rs->metadata['1301']['status'] === 'pending_keep', 'An older checksum must not finalize the current kept original.');
-        check(!reconcileCursor($command, $expected), 'An older file version must not satisfy the expected upload.');
-        harvestWithGap($command, [record('1301', 'completed', $currentMd5, 'current-version')]);
-        check($rs->metadata['1301']['status'] === 'offloaded_keep', 'The correct current version must finalize.');
-        check(reconcileCursor($command, $expected), 'A later successful version must clear the earlier finalization failure.');
+        check($rs->metadata['1301']['status'] === 'offloaded_keep', 'A completed known upload must finalize even when the current MD5 field differs.');
+        check(reconcileCursor($command, $expected), 'The accepted policy checks archive identity and final metadata, not current bytes.');
     };
 
     $tests['never uploaded validation failures do not count as outstanding uploads'] = function (): void {
@@ -479,14 +474,14 @@ namespace {
         check(snapshot($command) === null, 'Repeated rows must not conceal a missing expected resource.');
     };
 
-    $tests['retained-original mode also verifies the current file version'] = function (): void {
+    $tests['retained-original mode verifies final metadata without downloading the current file'] = function (): void {
         [$command, $rs] = fixtureCommand(['1501']);
         property($command, 'deleteOriginals', false);
         $expected = snapshot($command);
         harvestWithGap($command, [record('1501')]);
         check($rs->replaced === [] && reconcileCursor($command, $expected), 'A correctly archived retained file should permit advancement.');
-        $rs->currentChecksums['1501'] = str_repeat('b', 32);
-        check(!reconcileCursor($command, $expected), 'Changed retained-file bytes must invalidate the completion proof.');
+        $rs->metadata['1501']['originalfilename'] = 'different-filename.tif';
+        check(!reconcileCursor($command, $expected), 'The expected filename must still be present at the final check.');
     };
 
     $tests['an empty final queue alone is not proof of processing'] = function (): void {
@@ -496,6 +491,48 @@ namespace {
         $rs->metadata['1601']['status'] = 'offloaded';
         check(snapshot($command) === [], 'The resource has disappeared from the outstanding queue.');
         check(!reconcileCursor($command, $expected), 'A manual status change cannot stand in for checksum-verified processing evidence.');
+    };
+
+    $tests['all completion modes leave original content changes to the user'] = function (): void {
+        foreach ([true, false] as $keepOriginal) {
+            [$command, $rs] = fixtureCommand(['1701']);
+            if ($keepOriginal) {
+                $rs->metadata['1701']['status'] = 'pending_keep';
+            }
+            // A current MD5 field may differ; the archive is checked against upload history.
+            $rs->metadata['1701']['md5'] = str_repeat('b', 32);
+            $expected = snapshot($command);
+            harvestWithGap($command, [record('1701')]);
+            check($rs->metadata['1701']['status'] === ($keepOriginal ? 'offloaded_keep' : 'offloaded'), 'A changed current MD5 field must not block a verified upload.');
+            check(reconcileCursor($command, $expected), 'Completion and cursor verification must not read original bytes.');
+        }
+    };
+
+    $tests['invalid preservation checksums still block finalization and cursor advancement'] = function (): void {
+        foreach (['', 'not-an-md5', str_repeat('b', 32)] as $checksum) {
+            [$command, $rs] = fixtureCommand(['1702']);
+            $expected = snapshot($command);
+            harvestWithGap($command, [record('1702', 'completed', $checksum)]);
+            check($rs->replaced === [] && $rs->metadata['1702']['status'] === 'pending', 'Invalid or unrecognized archive MD5 must preserve the original.');
+            check(!reconcileCursor($command, $expected), 'An unverified archive must not satisfy the expected upload.');
+        }
+    };
+
+    $tests['historical upload checksums remain usable for their resource'] = function (): void {
+        [$command, $rs] = fixtureCommand(['1703']);
+        $newMd5 = str_repeat('b', 32);
+        property($command, 'knownOffloadChecksumsByResource', ['1703' => [ARCHIVED_MD5 => true, $newMd5 => true]]);
+        $rs->metadata['1703']['md5'] = $newMd5;
+        $expected = snapshot($command);
+        harvestWithGap($command, [record('1703')]);
+        check($rs->replaced === ['1703'] && reconcileCursor($command, $expected), 'A known archived upload can finalize; choosing not to compare a newer original is intentional.');
+    };
+
+    $tests['a checksum uploaded for another resource cannot approve this resource'] = function (): void {
+        [$command, $rs] = fixtureCommand(['1704']);
+        property($command, 'knownOffloadChecksumsByResource', ['1704' => [str_repeat('c', 32) => true], '9999' => [ARCHIVED_MD5 => true]]);
+        harvestWithGap($command, [record('1704')]);
+        check($rs->replaced === [] && !isset($rs->metadata['1704']['asset_url']), 'Resource ID and uploaded MD5 must match together.');
     };
 
     foreach ($tests as $name => $test) {

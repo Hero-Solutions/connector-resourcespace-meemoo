@@ -990,11 +990,6 @@ class OffloadResourcesCommand extends Command
             return 'Cannot safely replace the original because its file extension is missing.';
         }
 
-        $currentMd5 = $this->resourceSpace->getOriginalFileMd5($resourceId, $extension);
-        if ($currentMd5 === null) {
-            return 'Cannot safely replace the original because the current ResourceSpace file could not be downloaded and verified.';
-        }
-
         $validArchivedMd5Found = false;
         foreach (array_reverse($this->splitStoredUrls($storedAssetUrls)) as $assetUrl) {
             $identifierPosition = strrpos($assetUrl, '/');
@@ -1013,7 +1008,16 @@ class OffloadResourcesCommand extends Command
             }
 
             $validArchivedMd5Found = true;
-            if (hash_equals($archivedMd5, $currentMd5)) {
+            $uploadedResourceId = $this->withFreshDatabaseConnection(
+                static fn (Connection $connection) => $connection->fetchOne(
+                    'SELECT resource_id FROM file_checksums WHERE file_checksum = ? AND resource_id = ?',
+                    [$archivedMd5, (int) $resourceId]
+                ),
+                'checking the resource ID and MD5 of an archived upload'
+            );
+            if ($uploadedResourceId !== false && (int) $uploadedResourceId === (int) $resourceId) {
+                // The archive must contain a file uploaded for this resource. Users are
+                // responsible for not changing the original during the offload period.
                 return null;
             }
         }
@@ -1022,7 +1026,7 @@ class OffloadResourcesCommand extends Command
             return 'Cannot safely replace the original because no stored meemoo asset contains a valid MD5 checksum.';
         }
 
-        return 'The current ResourceSpace original does not match any MD5 checksum archived by meemoo; the original was not replaced.';
+        return 'No stored meemoo asset matches an MD5 uploaded for this ResourceSpace resource; the original was not replaced.';
     }
 
     private function splitStoredUrls(string $storedUrls): array
@@ -1422,19 +1426,23 @@ class OffloadResourcesCommand extends Command
 
     private function storeUploadedChecksum(string $md5, int $resourceId): void
     {
+        $md5 = $this->normalizeMd5($md5);
+        if ($md5 === null || $resourceId < 1) {
+            throw new \RuntimeException('Cannot register an upload without a valid MD5 and resource ID.');
+        }
         $this->withFreshDatabaseConnection(
             static function (Connection $connection) use ($md5, $resourceId): void {
                 // Check first so a retry is safe when MySQL committed the previous INSERT but the
                 // connection disappeared before the connector received the result.
-                $storedResourceId = $connection->fetchOne(
+                $stored = $connection->fetchAssociative(
                     'SELECT resource_id FROM file_checksums WHERE file_checksum = ?',
                     [$md5]
                 );
-                if ($storedResourceId !== false) {
-                    if ((int) $storedResourceId !== $resourceId) {
+                if ($stored !== false) {
+                    if ((int) $stored['resource_id'] !== $resourceId) {
                         throw new \RuntimeException(
                             'Checksum ' . $md5 . ' is already registered for ResourceSpace resource '
-                            . $storedResourceId . ', not resource ' . $resourceId . '.'
+                            . $stored['resource_id'] . ', not resource ' . $resourceId . '.'
                         );
                     }
                     return;

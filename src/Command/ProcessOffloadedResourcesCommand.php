@@ -379,18 +379,16 @@ class ProcessOffloadedResourcesCommand extends Command
             $replaced = $this->deleteOriginals
                 && $upload['final_status'] === $this->offloadStatusField['values']['offloaded'];
             if ($replaced) {
-                // The normal replacement path verified both the original archive MD5
-                // and the downloaded replacement bytes before the final status write.
-                if (!$evidence['original_verified'] || !$this->resourceSpace->isReplacementFilename($id, $filename)) {
+                // Record actual replacement success, after the upload ID+MD5 check.
+                if (!$evidence['replacement_completed'] || !$this->resourceSpace->isReplacementFilename($id, $filename)) {
                     echo 'WARNING: Cannot verify replacement completion for upload ' . $id . '; cursor retained.' . PHP_EOL;
                     return false;
                 }
             } else {
-                // Kept originals must still be the expected version at the final check.
-                $extension = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
-                $md5 = $extension === '' ? null : $this->resourceSpace->getOriginalFileMd5($id, $extension);
-                if ($filename !== $upload['filename'] || $md5 === null || !hash_equals($evidence['archive_md5'], $md5)) {
-                    echo 'WARNING: Cannot verify the current file version for finalized upload ' . $id . '; cursor retained.' . PHP_EOL;
+                // Keep the expected filename, but do not re-download or compare its bytes.
+                // Changes to original content during offload are the user's responsibility.
+                if ($filename !== $upload['filename']) {
+                    echo 'WARNING: Filename changed for finalized upload ' . $id . '; cursor retained.' . PHP_EOL;
                     return false;
                 }
             }
@@ -940,7 +938,7 @@ class ProcessOffloadedResourcesCommand extends Command
                         $updatedAssetUrl = false;
                         $updatedImageUrl = false;
                         $updatedStatus = false;
-                        $originalVerified = false;
+                        $replacementCompleted = false;
 
                         if (!empty($resourceMetadata[$statusKey])) {
                             $existingAssetUrl = $resourceMetadata[$this->resourceSpaceMetadataFields['meemoo_asset_url']] ?? '';
@@ -987,17 +985,12 @@ class ProcessOffloadedResourcesCommand extends Command
                             ]));
                             if (!$this->dryRun && in_array($resourceMetadata[$statusKey], $finalizationStatuses, true)
                                 && !$this->resourceSpace->isReplacementFilename($resourceId, $resourceMetadata['originalfilename'] ?? null)) {
-                                // This applies to kept originals too: a completed older file
-                                // version must never finalize the current upload of the same ID.
-                                $safetyError = $this->getReplacementSafetyError(
-                                    $resourceId, $resourceMetadata['originalfilename'] ?? null, $archivedMd5
-                                );
+                                $safetyError = $this->getOriginalFilenameError($resourceMetadata['originalfilename'] ?? null);
                                 if ($safetyError !== null) {
                                     $this->failResourceProcessing($resourceId, $safetyError,
                                         $resourceMetadata[$this->resourceSpaceMetadataFields['offload_error']] ?? '');
                                     return;
                                 }
-                                $originalVerified = true;
                             }
 
                             if ($resourceMetadata[$statusKey] == $this->offloadStatusField['values']['offload']
@@ -1018,6 +1011,7 @@ class ProcessOffloadedResourcesCommand extends Command
                                             );
                                             return;
                                         }
+                                        $replacementCompleted = true;
                                         echo 'Replaced resource ' . $resourceId . ' original file: ' . $replaceMessage . PHP_EOL;
                                     }
                                     if (!$this->clearProcessingError(
@@ -1076,7 +1070,7 @@ class ProcessOffloadedResourcesCommand extends Command
                                     'image_url' => $imageUrl,
                                     'source_filename' => $resourceMetadata['originalfilename'] ?? '',
                                     'offload_time' => trim((string) ($resourceMetadata[$this->resourceSpaceMetadataFields['offload_timestamp_resource']] ?? '')),
-                                    'original_verified' => $originalVerified,
+                                    'replacement_completed' => $replacementCompleted,
                                 ];
                             }
                         }
@@ -1161,7 +1155,7 @@ class ProcessOffloadedResourcesCommand extends Command
         }
     }
 
-    private function getReplacementSafetyError($resourceId, $originalFilename, string $archivedMd5): ?string
+    private function getOriginalFilenameError($originalFilename): ?string
     {
         if (!is_string($originalFilename) || trim($originalFilename) === '') {
             return 'Cannot safely replace the original because its filename is missing.';
@@ -1170,15 +1164,6 @@ class ProcessOffloadedResourcesCommand extends Command
         $extension = strtolower(pathinfo($originalFilename, PATHINFO_EXTENSION));
         if ($extension === '') {
             return 'Cannot safely replace the original because its file extension is missing.';
-        }
-
-        $currentMd5 = $this->resourceSpace->getOriginalFileMd5($resourceId, $extension);
-        if ($currentMd5 === null) {
-            return 'Cannot safely replace the original because the current ResourceSpace file could not be downloaded and verified.';
-        }
-
-        if (!hash_equals($archivedMd5, $currentMd5)) {
-            return 'The current ResourceSpace original does not match the MD5 checksum archived by meemoo; the original was not replaced.';
         }
 
         return null;
