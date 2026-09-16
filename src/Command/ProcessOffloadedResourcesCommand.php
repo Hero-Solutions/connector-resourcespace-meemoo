@@ -344,21 +344,58 @@ class ProcessOffloadedResourcesCommand extends Command
         if ($this->dryRun || $this->resourceIdFilter !== null || $expected === null) {
             return false;
         }
+        $blocked = false;
         if ($this->resourcesAwaitingFinalization !== []) {
             echo 'WARNING: Cannot advance the processing cursor: ' . count($this->resourcesAwaitingFinalization)
                 . ' retrieved resources did not complete local finalization.' . PHP_EOL;
-            return false;
+            foreach ($this->resourcesAwaitingFinalization as $id => $diagnostic) {
+                $this->logCursorBlocker($id, $diagnostic + ['expected_upload' => isset($expected[$id])]);
+            }
+            $blocked = true;
         }
+        // Report every unresolved expected upload using the harvested data, even when
+        // another record already blocks advancement. This adds no API requests.
         foreach ($expected as $id => $upload) {
             $evidence = $this->finalizedUploads[$id] ?? null;
-            if ($evidence === null || $upload['filename'] === '' || $upload['offload_time'] === ''
+            if ($evidence === null) {
+                $blocked = true;
+                if (isset($this->resourcesAwaitingFinalization[$id])) {
+                    continue; // Already explained above, including its ResourceSpace state.
+                }
+                $statuses = array_keys($this->observedArchiveStatuses[$id] ?? []);
+                if ($statuses === []) {
+                    $reason = 'No OAI-PMH record was retrieved for this expected upload.';
+                } elseif (empty($this->md5VerifiedResourceIds[$id])) {
+                    $reason = 'No retrieved archive record passed the resource ID and uploaded MD5 check.';
+                } elseif (in_array((string) $id, $this->resourcesProcessed, true)) {
+                    $reason = 'A completed archive record was found, but this run did not finalize the expected upload.';
+                } else {
+                    $reason = 'No completed, MD5-verified archive record finalized this expected upload.';
+                }
+                $this->logCursorBlocker($id, [
+                    'reason' => $reason, 'collection' => $upload['collection'], 'expected_upload' => true,
+                    'archive_statuses' => $statuses,
+                    'checksum_error' => $this->resourceChecksumMismatches[$id] ?? null,
+                ]);
+                continue;
+            }
+            if ($upload['filename'] === '' || $upload['offload_time'] === ''
                 || $evidence['collection'] !== $upload['collection']
                 || $evidence['source_filename'] !== $upload['filename']
                 || $evidence['offload_time'] !== $upload['offload_time']) {
-                echo 'WARNING: Cannot advance the processing cursor: upload ' . $id
-                    . ' was not fully finalized with its expected file and offload time.' . PHP_EOL;
-                return false;
+                $this->logCursorBlocker($id, [
+                    'reason' => 'Finalization does not match the expected collection, filename or offload time.',
+                    'expected' => $upload,
+                    'observed' => array_intersect_key($evidence, array_flip(['collection', 'source_filename', 'offload_time'])),
+                ]);
+                $blocked = true;
             }
+        }
+        if ($blocked) {
+            return false;
+        }
+        foreach ($expected as $id => $upload) {
+            $evidence = $this->finalizedUploads[$id];
             $readFailed = false;
             $raw = $this->resourceSpace->getRawResourceFieldData($id, $readFailed);
             if ($readFailed || !is_array($raw) || $raw === []) {
@@ -402,6 +439,13 @@ class ProcessOffloadedResourcesCommand extends Command
         }
         echo 'INFO: All ' . count($expected) . ' expected uploads are fully finalized; no outstanding uploads remain.' . PHP_EOL;
         return true;
+    }
+
+    private function logCursorBlocker($resourceId, array $diagnostic): void
+    {
+        echo 'WARNING: Cursor blocked for resource ' . $resourceId . ': '
+            . json_encode($diagnostic, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE)
+            . PHP_EOL;
     }
 
     private function processOaiPmhApi($collections, DateTime $from, ?DateTime $until = null): void
@@ -903,7 +947,10 @@ class ProcessOffloadedResourcesCommand extends Command
                     if (!in_array($resourceId, $this->resourcesProcessed, true)) {
                         $this->resourcesProcessed[] = $resourceId;
                     }
-                    $this->resourcesAwaitingFinalization[$resourceId] = true;
+                    $this->resourcesAwaitingFinalization[$resourceId] = [
+                        'reason' => 'Completed archive record did not finish local finalization.',
+                        'collection' => $collection, 'asset_id' => $assetId,
+                    ];
 
                     $imageUrl = empty($mediaId)
                         ? null
@@ -912,27 +959,32 @@ class ProcessOffloadedResourcesCommand extends Command
 
                     $resourceReadFailed = false;
                     $rawResourceData = $this->resourceSpace->getRawResourceFieldData($resourceId, $resourceReadFailed);
+                    $resourceMetadata = !$resourceReadFailed && is_array($rawResourceData)
+                        ? $this->resourceSpace->getResourceFieldDataAsAssocArray($rawResourceData) : [];
+                    if (!$resourceReadFailed && $rawResourceData !== null) {
+                        $this->resourcesAwaitingFinalization[$resourceId]['resource_status'] = $resourceMetadata[$this->offloadStatusField['key']] ?? null;
+                        $this->resourcesAwaitingFinalization[$resourceId]['offload_error'] = $resourceMetadata[$this->resourceSpaceMetadataFields['offload_error']] ?? '';
+                    }
                     if ($resourceReadFailed) {
+                        $this->resourcesAwaitingFinalization[$resourceId]['reason'] = 'Could not retrieve ResourceSpace metadata.';
                         echo 'ERROR: Could not retrieve ResourceSpace metadata for resource ' . $resourceId . '.' . PHP_EOL;
                         $this->processError = true;
                     } else if ($rawResourceData == null) {
+                        $this->resourcesAwaitingFinalization[$resourceId]['reason'] = 'Resource was not found in ResourceSpace.';
                         echo 'ERROR: Resource ' . $resourceId . ' not found in ResourceSpace!' . PHP_EOL;
                     } else if (trim((string) $assetId) === '') {
-                        $currentMetadata = $this->resourceSpace->getResourceFieldDataAsAssocArray($rawResourceData);
                         $this->failResourceProcessing(
                             $resourceId,
                             'Cannot create the meemoo asset URL from the OAI-PMH record.',
-                            $currentMetadata[$this->resourceSpaceMetadataFields['offload_error']] ?? ''
+                            $resourceMetadata[$this->resourceSpaceMetadataFields['offload_error']] ?? ''
                         );
                     } else if (empty($imageUrl)) {
-                        $currentMetadata = $this->resourceSpace->getResourceFieldDataAsAssocArray($rawResourceData);
                         $this->failResourceProcessing(
                             $resourceId,
                             'Cannot create the meemoo original download URL from the OAI-PMH record.',
-                            $currentMetadata[$this->resourceSpaceMetadataFields['offload_error']] ?? ''
+                            $resourceMetadata[$this->resourceSpaceMetadataFields['offload_error']] ?? ''
                         );
                     } else {
-                        $resourceMetadata = $this->resourceSpace->getResourceFieldDataAsAssocArray($rawResourceData);
                         $statusKey = $this->offloadStatusField['key'];
 
                         $updatedAssetUrl = false;
@@ -1073,6 +1125,16 @@ class ProcessOffloadedResourcesCommand extends Command
                                     'replacement_completed' => $replacementCompleted,
                                 ];
                             }
+                        } elseif (!$this->dryRun) {
+                            $status = $resourceMetadata[$statusKey] ?? '';
+                            $this->resourcesAwaitingFinalization[$resourceId]['reason'] = empty($status)
+                                ? 'ResourceSpace offload status is empty.'
+                                : (in_array($status, [
+                                    $this->offloadStatusField['values']['offloaded'],
+                                    $this->offloadStatusField['values']['offloaded_but_keep_original'],
+                                ], true)
+                                    ? 'ResourceSpace has a final offload status, but its offload error is not empty.'
+                                    : 'ResourceSpace offload status is not handled by automatic finalization.');
                         }
                         if ($this->verbose) {
                             echo ($this->dryRun ? ' DRY RUN - ' : '')
@@ -1137,6 +1199,9 @@ class ProcessOffloadedResourcesCommand extends Command
 
     private function failResourceProcessing($resourceId, string $message, $currentError = ''): void
     {
+        if (isset($this->resourcesAwaitingFinalization[$resourceId])) {
+            $this->resourcesAwaitingFinalization[$resourceId]['reason'] = $message;
+        }
         echo 'ERROR at resource ' . $resourceId . ': ' . $message . PHP_EOL;
         $this->processError = true;
 
@@ -1214,6 +1279,9 @@ class ProcessOffloadedResourcesCommand extends Command
             return true;
         }
 
+        if (isset($this->resourcesAwaitingFinalization[$resourceId])) {
+            $this->resourcesAwaitingFinalization[$resourceId]['reason'] = 'The previous processing error could not be cleared in ResourceSpace.';
+        }
         echo 'ERROR at resource ' . $resourceId . ': the previous processing error could not be cleared in ResourceSpace.' . PHP_EOL;
         $this->processError = true;
         return false;

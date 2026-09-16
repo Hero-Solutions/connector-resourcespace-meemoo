@@ -139,6 +139,12 @@ when the cursor advances. The cursor is bounded by the harvest's starting cutoff
 changes made during a long run remain eligible next time. Targeted repairs and dry runs
 never advance the global cursor.
 
+When local finalization blocks the cursor, `Cursor blocked for resource` log lines
+identify the resource, archive asset, observed ResourceSpace status/error and reason.
+The same report lists other expected uploads without completion evidence, including
+observed archive statuses or checksum mismatches. These diagnostics use data already
+retrieved during the run and do not make additional API requests.
+
 ### Upload verification and user responsibility
 
 The connector records the full-file MD5 of the exact file uploaded to meemoo, linked

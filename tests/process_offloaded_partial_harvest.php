@@ -83,6 +83,7 @@ namespace {
         public array $failedWrites = [];
         public array $ignoredWrites = [];
         public array $failedReads = [];
+        public int $metadataReads = 0;
         public ?Closure $searchResponse = null;
 
         public function __construct(array $ids)
@@ -98,6 +99,7 @@ namespace {
 
         public function getRawResourceFieldData($id, ?bool &$requestFailed = null): mixed
         {
+            $this->metadataReads++;
             $requestFailed = isset($this->failedReads[$id]);
             return $this->metadata[$id] ?? null;
         }
@@ -243,7 +245,7 @@ namespace {
         }
     }
 
-    function reconcileCursor(object $command, ?array $expected): bool
+    function reconcileCursor(object $command, ?array $expected, ?string &$log = null): bool
     {
         ob_start();
         try {
@@ -252,7 +254,7 @@ namespace {
             ));
             return invoke($command, 'shouldAdvanceLastProcessedTimestamp');
         } finally {
-            ob_end_clean();
+            $log = ob_get_clean();
         }
     }
 
@@ -533,6 +535,80 @@ namespace {
         property($command, 'knownOffloadChecksumsByResource', ['1704' => [str_repeat('c', 32) => true], '9999' => [ARCHIVED_MD5 => true]]);
         harvestWithGap($command, [record('1704')]);
         check($rs->replaced === [] && !isset($rs->metadata['1704']['asset_url']), 'Resource ID and uploaded MD5 must match together.');
+    };
+
+    $tests['cursor diagnostics explain all unresolved uploads without additional metadata requests'] = function (): void {
+        [$command, $rs] = fixtureCommand(['1801', '1802', '1803', '1804', '1805']);
+        $expected = snapshot($command);
+        $rs->metadata['1801']['status'] = 'offloaded';
+        $rs->metadata['1801']['error'] = 'Previous offload failed.';
+        harvestWithGap($command, [
+            record('1801'), record('1802', 'in_progress'),
+            record('1804', 'completed', str_repeat('b', 32)),
+            record('1805'), record('1805', 'in_progress'),
+        ]);
+        $readsBefore = $rs->metadataReads;
+        $metadataBefore = $rs->metadata;
+        check(!reconcileCursor($command, $expected, $log), 'Unresolved uploads must retain the cursor.');
+        check($rs->metadataReads === $readsBefore && $rs->metadata === $metadataBefore,
+            'Explaining known blockers must use existing observations without extra reads or writes.');
+        preg_match_all('/^WARNING: Cursor blocked for resource (\d+): (.+)$/m', $log, $matches, PREG_SET_ORDER);
+        $diagnostics = [];
+        foreach ($matches as $match) {
+            $diagnostics[$match[1]] = json_decode($match[2], true, 512, JSON_THROW_ON_ERROR);
+        }
+        check(array_keys($diagnostics) === [1801, 1802, 1803, 1804],
+            'The first local blocker must not hide other unresolved uploads; completed historical versions must not be mislabeled.');
+        check($diagnostics[1801]['resource_status'] === 'offloaded'
+            && $diagnostics[1801]['offload_error'] === 'Previous offload failed.'
+            && str_contains($diagnostics[1801]['reason'], 'offload error is not empty'),
+            'An apparently completed resource must explain its remaining error.');
+        check($diagnostics[1802]['archive_statuses'] === ['in_progress']
+            && str_contains($diagnostics[1802]['reason'], 'No completed'), 'In-progress archival must be distinguishable.');
+        check(str_contains($diagnostics[1803]['reason'], 'No OAI-PMH record was retrieved'), 'Missing harvest evidence must be distinguishable.');
+        check(str_contains($diagnostics[1804]['reason'], 'uploaded MD5 check')
+            && $diagnostics[1804]['checksum_error'] !== null, 'A checksum mismatch must not be mislabeled as missing.');
+    };
+
+    $tests['silent finalization blockers report empty and unhandled ResourceSpace statuses'] = function (): void {
+        foreach (['' => 'status is empty', 'manual_review' => 'not handled by automatic finalization'] as $status => $reason) {
+            [$command, $rs] = fixtureCommand(['1806']);
+            $rs->metadata['1806']['status'] = $status;
+            $expected = snapshot($command);
+            check($expected === [], 'This fixture is outside the outstanding-upload selection.');
+            harvestWithGap($command, [record('1806')]);
+            check(!reconcileCursor($command, $expected, $log), 'Existing finalization restrictions must remain unchanged.');
+            check(str_contains($log, 'Cursor blocked for resource 1806:')
+                && str_contains($log, $reason) && str_contains($log, '"expected_upload":false'),
+                'The log must identify and explain a blocker even outside the initial inventory.');
+            check($rs->metadata['1806']['status'] === $status && $rs->replaced === [],
+                'Diagnostics must not change the resource status or replace an original.');
+        }
+    };
+
+    $tests['failed finalization writes retain their concrete reason in the cursor report'] = function (): void {
+        [$command, $rs] = fixtureCommand(['1807']);
+        $expected = snapshot($command);
+        $rs->failedWrites['1807']['status'] = true;
+        harvestWithGap($command, [record('1807')]);
+        check(!reconcileCursor($command, $expected, $log), 'A failed final status write must still block the cursor.');
+        check(str_contains($log, 'Cursor blocked for resource 1807:')
+            && str_contains($log, 'final Offloaded status could not be written'),
+            'The final diagnostic must retain the actual failure, not just a generic unfinished count.');
+    };
+
+    $tests['a resolved blocker leaves no stale diagnostic and permits the existing cursor fallback'] = function (): void {
+        [$command, $rs] = fixtureCommand(['1808']);
+        $expected = snapshot($command);
+        $rs->metadata['1808']['status'] = 'offloaded';
+        $rs->metadata['1808']['error'] = 'Previous error.';
+        harvestWithGap($command, [record('1808')]);
+        check(!reconcileCursor($command, $expected, $log), 'The unresolved error must be reported first.');
+        $rs->metadata['1808']['status'] = 'pending';
+        harvestWithGap($command, [record('1808')]);
+        check(reconcileCursor($command, $expected, $log), 'Successful finalization of every expected upload must still permit advancement.');
+        check(!str_contains($log, 'Cursor blocked for resource') && value($command, 'resourcesAwaitingFinalization') === [],
+            'Successful processing must remove the old blocker and its diagnostic.');
     };
 
     foreach ($tests as $name => $test) {
