@@ -154,7 +154,7 @@ class ProcessOffloadedResourcesCommand extends Command
         $this->resourcesAwaitingFinalization = [];
         $pendingProcessingGraceHours = $this->params->has('pending_processing_grace_hours')
             ? $this->params->get('pending_processing_grace_hours')
-            : 48;
+            : 720; // 30 days
         if (!is_numeric($pendingProcessingGraceHours) || (int) $pendingProcessingGraceHours < 1) {
             echo 'ERROR: pending_processing_grace_hours must be a positive number.' . PHP_EOL;
             return Command::INVALID;

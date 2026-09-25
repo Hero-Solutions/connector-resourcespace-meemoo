@@ -109,6 +109,13 @@ To check if the last offload was successful and delete the appropriate original 
 php bin/console app:process-offloaded-resources
 ```
 
+Pending uploads have a default processing grace period of 720 hours (30 days),
+measured from their recorded file offload time. After this period, a missing or
+unfinished archive record can cause the upload to be marked failed, but only after
+a complete OAI-PMH harvest. An explicit `pending_processing_grace_hours` setting
+overrides this default. The same period determines the minimum rolling harvest
+lookback, with an additional two hours for clock differences.
+
 The processor divides the requested OAI-PMH period into daily UTC windows. It attempts
 every window for a collection, retaining individually readable records even when a
 later page or another window fails. If MediaHaven returns an empty HTTP 404 or an invalid end-of-pagination error,
