@@ -5,10 +5,14 @@ namespace App\ResourceSpace;
 use App\Entity\FileChecksum;
 use App\Util\DateTimeUtil;
 use App\Util\HttpUtil;
+use App\Util\TiffImageChecksum;
+use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
 use Symfony\Component\DependencyInjection\ParameterBag\ParameterBagInterface;
 
 class ResourceSpace
 {
+    public const ORIGINAL_UNVERIFIED = 'Could not verify that the current ResourceSpace original is the delivered image. The original was kept and its offload is paused.';
+
     private string $apiUrl;
     private string $apiUsername;
     private string $apiKey;
@@ -251,7 +255,7 @@ class ResourceSpace
         return $this->updateFieldVerified($id, $field, $storedValue, $attempts);
     }
 
-    private function normalizeErrorMessage($value): string
+    public function normalizeErrorMessage($value): string
     {
         $message = (string) ($value ?? '');
         if (preg_match('/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} - (.*)$/s', $message, $matches) === 1) {
@@ -271,6 +275,9 @@ class ResourceSpace
         // Match that exact prefix instead of treating any filename containing the id and type
         // as a replacement.
         $basename = basename(str_replace('\\', '/', trim($filename)));
+        if (strtolower(pathinfo($basename, PATHINFO_EXTENSION)) !== 'jpg') {
+            return false;
+        }
         foreach ($this->allImageTypes as $imageType) {
             if (str_starts_with($basename, (string) $id . $imageType . '_')) {
                 return true;
@@ -280,7 +287,21 @@ class ResourceSpace
         return false;
     }
 
-    public function replaceOriginal($id, $originalFilename, $entityManager): array
+    /** A local replacement keeps its own verified file MD5 in ResourceSpace. */
+    public function getDeliveryFields(int $id, array $metadata, string $timeField, ?int $sentAt, ?string $md5): array
+    {
+        $fields = [];
+        if ($md5 !== null && !$this->isReplacementFilename($id, $metadata['originalfilename'] ?? null)) {
+            $fields['md5checksum'] = $md5;
+        }
+        if ($sentAt !== null) {
+            $fields[$timeField] = DateTimeUtil::formatTimestampWithTimezone($sentAt);
+        }
+        return $fields;
+    }
+
+    /** @param (callable(): ?string)|null $verifyCurrentOriginal Returns a reason to keep the original, or null to proceed. */
+    public function replaceOriginal($id, $originalFilename, $entityManager, ?callable $verifyCurrentOriginal = null): array
     {
         $data = array('status' => false, 'message' => 'No alternative image found, original has not been deleted.');
         if (!is_string($originalFilename) || trim($originalFilename) === '') {
@@ -348,6 +369,14 @@ class ResourceSpace
                             break;
                         }
 
+                        // Manual deletion must check the current original after the preview is ready, just before overwriting it.
+                        if ($verifyCurrentOriginal !== null) {
+                            $error = $verifyCurrentOriginal();
+                            if ($error !== null) {
+                                $data['message'] = $error;
+                                break;
+                            }
+                        }
                         $apiCallResult = $this->doApiCall('replace_resource_file&param1=' . $id . '&param2=' . urlencode($fileUrl) . '&param3=1&param4=0&param5=0');
                         if ($apiCallResult === false) {
                             $data['message'] = 'ResourceSpace did not return a response while replacing the original.';
@@ -388,11 +417,13 @@ class ResourceSpace
                                 break;
                             }
 
-                            $fileChecksum = new FileChecksum();
-                            $fileChecksum->setFileChecksum($md5);
-                            $fileChecksum->setResourceId($id);
-                            $entityManager->persist($fileChecksum);
-                            $entityManager->flush();
+                            try {
+                                $entityManager->getConnection()->insert('file_checksums', [
+                                    'file_checksum' => $md5, 'resource_id' => $id, 'file_state' => FileChecksum::REPLACEMENT,
+                                ]);
+                            } catch (UniqueConstraintViolationException) {
+                                // These bytes are already protected against uploads. Preserve their existing history.
+                            }
                         }
                     } catch (\Throwable $e) {
                         $data = array(
@@ -414,37 +445,122 @@ class ResourceSpace
 
     public function getOriginalFileMd5($id, string $extension, bool $requireValidImage = false): ?string
     {
+        return $this->withOriginalFile($id, $extension, static function (string $path) use ($requireValidImage): ?string {
+            if ($requireValidImage && @getimagesize($path) === false) {
+                return null;
+            }
+            return md5_file($path) ?: null;
+        });
+    }
+
+    public static function fileModifiedTimestamp(array $resourceInfo): ?int
+    {
+        $time = strtotime((string) ($resourceInfo['file_modified'] ?? ''));
+        return $time === false ? null : $time;
+    }
+
+    public function getFileModified(int $id): ?int
+    {
+        try {
+            $response = $this->doApiCall('get_resource_data&param1=' . $id);
+            $data = $response === false ? null : json_decode($response, true);
+            return is_array($data) ? self::fileModifiedTimestamp($data) : null;
+        } catch (\Exception) {
+            return null;
+        }
+    }
+
+    public function isUnresolvedDeliveryError(int $id, string $error): bool
+    {
+        $message = $this->normalizeErrorMessage($error);
+        return preg_match('/^(No meemoo record was found within|Meemoo processing did not complete within) \d+ (?:hours?|days?)\b/', $message) === 1
+            || str_starts_with($message, 'The OAI-PMH record contains ResourceSpace ID ' . $id . ' but ')
+            || $message === self::ORIGINAL_UNVERIFIED;
+    }
+
+    public function warnUnverifiedOriginal(int $id, string $field, string $currentError): bool
+    {
+        if ($this->normalizeErrorMessage($currentError) === self::ORIGINAL_UNVERIFIED) {
+            return true;
+        }
+        echo 'WARNING at resource ' . $id . ': ' . self::ORIGINAL_UNVERIFIED . PHP_EOL;
+        return $this->updateErrorVerified($id, $field, self::ORIGINAL_UNVERIFIED, $currentError, true);
+    }
+
+    /** A missing file timestamp forces a content check. Null means there is no reliable comparison. */
+    public function originalMatchesUpload(int $id, string $filename, array $receipt, ?int $fileModified): ?bool
+    {
+        $sourceModified = $receipt['source_file_modified'] ?? null;
+        $sentAt = $receipt['uploaded_at'] ?? null;
+        if ($fileModified !== null && ($receipt['file_state'] ?? null) !== FileChecksum::VERIFY_PENDING) {
+            if ($sourceModified !== null && $fileModified === (int) $sourceModified) {
+                return true;
+            }
+            // Older receipts only have the time of upload.
+            if ($sourceModified === null && $sentAt !== null && $fileModified < (int) $sentAt) {
+                return true;
+            }
+        }
+
+        return $this->originalMatchesUploadedFiles($id, $filename, [strtolower($receipt['file_checksum']) => $receipt['tiff_image_md5_v1'] ?? null]);
+    }
+
+    /** @param array<string, ?string> $uploadChecksums Lowercase file MD5s mapped to their optional TIFF image checksums. */
+    public function originalMatchesUploadedFiles(int $id, string $filename, array $uploadChecksums): ?bool
+    {
+        $ext = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
+        return $this->withOriginalFile($id, $ext, static function (string $path) use ($uploadChecksums, $ext): ?bool {
+            $md5 = md5_file($path);
+            if ($md5 === false) {
+                return null;
+            }
+            if (array_key_exists($md5, $uploadChecksums)) {
+                return true;
+            }
+            $imageChecksums = [];
+            foreach ($uploadChecksums as $checksum) {
+                $checksum = strtolower(trim($checksum ?? ''));
+                if (preg_match('/^[0-9a-f]{32}$/D', $checksum)) {
+                    $imageChecksums[] = $checksum;
+                }
+            }
+            if ($imageChecksums === [] || !in_array($ext, ['tif', 'tiff'], true)) {
+                return null;
+            }
+            try {
+                $current = TiffImageChecksum::calculate($path);
+            } catch (\Throwable) {
+                return null;
+            }
+            if (in_array($current, $imageChecksums, true)) {
+                return true;
+            }
+            return count($imageChecksums) === count($uploadChecksums) ? false : null;
+        });
+    }
+
+    private function withOriginalFile($id, string $extension, callable $inspect): mixed
+    {
         $extension = strtolower(trim($extension));
         if ($extension === '') {
             return null;
         }
 
-        $sourceUrl = $this->getResourceUrl($id, $extension);
-        if (!is_string($sourceUrl) || trim($sourceUrl) === '') {
-            return null;
-        }
-
-        $temporaryPath = tempnam(sys_get_temp_dir(), 'rs_verify_');
-        if ($temporaryPath === false) {
-            return null;
-        }
-
+        $temporaryPath = null;
         try {
-            if (!$this->downloadFileVerified($sourceUrl, $temporaryPath)) {
+            $sourceUrl = $this->getResourceUrl($id, $extension);
+            if (!is_string($sourceUrl) || trim($sourceUrl) === '') {
                 return null;
             }
-            if ($requireValidImage && @getimagesize($temporaryPath) === false) {
+            $temporaryPath = tempnam(sys_get_temp_dir(), 'rs_verify_');
+            if ($temporaryPath === false || !$this->downloadFileVerified($sourceUrl, $temporaryPath)) {
                 return null;
             }
-
-            $md5 = md5_file($temporaryPath);
-            if (!is_string($md5) || !preg_match('/^[0-9A-Fa-f]{32}$/', $md5)) {
-                return null;
-            }
-
-            return strtolower($md5);
+            return $inspect($temporaryPath);
+        } catch (\Exception) {
+            return null;
         } finally {
-            if (is_file($temporaryPath)) {
+            if (is_string($temporaryPath) && is_file($temporaryPath)) {
                 @unlink($temporaryPath);
             }
         }

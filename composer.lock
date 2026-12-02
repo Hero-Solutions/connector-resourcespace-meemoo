@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "6971c54f37d98cba4dbd9e6997dfb797",
+    "content-hash": "bbbfc382c7f28f5c6c1826ec7632d198",
     "packages": [
         {
             "name": "caseyamcl/phpoaipmh",
@@ -3795,7 +3795,9 @@
         "ext-ctype": "*",
         "ext-curl": "*",
         "ext-dom": "*",
+        "ext-ffi": "*",
         "ext-iconv": "*",
+        "ext-imagick": "*",
         "ext-json": "*",
         "ext-libxml": "*"
     },

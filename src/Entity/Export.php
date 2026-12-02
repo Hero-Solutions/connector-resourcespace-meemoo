@@ -10,6 +10,7 @@ use Doctrine\ORM\Mapping as ORM;
 #[ORM\Table(name: 'exports')]
 class Export
 {
+    #[ORM\Id]
     #[ORM\Column(type: 'string', length: 255)]
     private string $publisher;
 
@@ -17,6 +18,7 @@ class Export
     #[ORM\Column(type: 'string', length: 255)]
     private string $id;
 
+    #[ORM\Id]
     #[ORM\Column(type: 'string', length: 255)]
     private string $jobId;
 
@@ -26,8 +28,8 @@ class Export
     #[ORM\Column(type: 'string', length: 255, nullable: true)]
     private ?string $downloadUrl = null;
 
-    #[ORM\Column(type: 'datetime')]
-    private DateTimeInterface $expires;
+    #[ORM\Column(type: 'datetime', nullable: true)]
+    private ?DateTimeInterface $expires = null;
 
     public function getPublisher(): string
     {
@@ -84,12 +86,12 @@ class Export
         return $this;
     }
 
-    public function getExpires(): DateTimeInterface
+    public function getExpires(): ?DateTimeInterface
     {
         return $this->expires;
     }
 
-    public function setExpires(DateTimeInterface $expires): self
+    public function setExpires(?DateTimeInterface $expires): self
     {
         $this->expires = $expires;
         return $this;

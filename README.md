@@ -7,19 +7,25 @@ The connector requires the following components (specific installation instructi
 * Access to a ResourceSpace instance
 * PHP >= 8.2; see [PHP for Windows](https://windows.php.net/download).
 * PHP openssl and ssh2 extensions
+* Composer requires the Imagick and FFI PHP extensions. File offloads also require TIFF support in Imagick and access to the libtiff 4.5+ shared library from PHP CLI. PHP's default `ffi.enable=preload` permits CLI use. Debian 12 and Ubuntu 24.04 provide `libtiff6`. On Windows the Imagick distribution can supply `CORE_RL_tiff_.dll` alongside `php.exe`.
 * A MySQL or MariaDB server
 * [Composer](https://getcomposer.org/download) to install the locked PHP dependencies, including Symfony 7.4.
 * [Git Bash](https://git-scm.com/downloads), or an alternative Git command line tool for non-Windows users.
 
 ## Preparation
 
-You need to provide a database to use with the connector. It stores full-file MD5 checksums to prevent duplicate offloads and identify archived uploads, and export jobs with their status and download URLs with their expiry date.
+The connector database stores upload receipts and export jobs. For an existing installation, apply each outstanding migration once, in date order, before starting the updated connector. The [checksum migration](migrations/20261130_offload_checksums.sql) adds upload receipts. The [file modification time migration](migrations/20261201_offload_source_file_modified.sql) adds the ResourceSpace file timestamp to each new receipt. New installations can use the schema below.
 Two tables must be present in this database, called 'file_checksums' and 'exports', according to the following schema:
 ```
 CREATE TABLE `file_checksums` (
     `file_checksum` CHAR(32) NOT NULL,
     `resource_id` INT UNSIGNED NOT NULL,
-    PRIMARY KEY(file_checksum)
+    `tiff_image_md5_v1` CHAR(32) NULL,
+    `uploaded_at` BIGINT NULL,
+    `source_file_modified` BIGINT NULL,
+    `file_state` VARCHAR(16) NULL,
+    PRIMARY KEY(file_checksum),
+    INDEX idx_resource_image_md5 (resource_id, tiff_image_md5_v1)
 );
 CREATE TABLE `exports` (
     `publisher` VARCHAR(255) NOT NULL,
@@ -110,9 +116,11 @@ php bin/console app:process-offloaded-resources
 ```
 
 Pending uploads have a default processing grace period of 720 hours (30 days),
-measured from their recorded file offload time. After this period, a missing or
-unfinished archive record can cause the upload to be marked failed, but only after
-a complete OAI-PMH harvest. An explicit `pending_processing_grace_hours` setting
+measured from the successful transfer of the file and its XML. The resource stays
+Pending until meemoo confirms completion for that delivery. After the grace period
+the connector records one warning in the offload error field if the field is empty.
+Credits or other metadata edits during this wait are picked up after confirmation.
+A failed file or XML transfer remains eligible for retry. An explicit `pending_processing_grace_hours` setting
 overrides this default. The same period determines the minimum rolling harvest
 lookback, with an additional two hours for clock differences.
 
@@ -129,15 +137,15 @@ if the collection's coverage is incomplete. An OAI-PMH record is
 linked to ResourceSpace only when both its numeric ResourceSpace ID and preservation
 MD5 match a checksum stored by this connector for that resource during upload.
 
-An incomplete harvest still logs the failed window, returns a non-zero exit code and
-disables missing-resource conclusions. It normally keeps `last_processed_timestamp`
+An incomplete harvest logs the failed window and returns a non-zero exit code.
+It normally keeps `last_processed_timestamp`
 unchanged so unread periods are retried without blocking valid records elsewhere.
 The cursor may nevertheless advance when every outstanding connector upload is proven
 fully finalized. Before processing, the command takes a paginated ResourceSpace
 snapshot of pending uploads and previously uploaded resources still marked ready or
 failed. Never-uploaded validation failures are excluded. Completion evidence is recorded
 only after the archive ID/checksum/status checks and all required local operations have
-succeeded. Original file contents are not compared again during finalization.
+succeeded.
 Afterwards, final status, collection, offload time, cleared errors and archive/download
 links are read back, and a second complete search must find no outstanding uploads.
 Missing records, unfinished archival, failed writes, changed uploads or incomplete
@@ -152,7 +160,31 @@ The same report lists other expected uploads without completion evidence, includ
 observed archive statuses or checksum mismatches. These diagnostics use data already
 retrieved during the run and do not make additional API requests.
 
-### Upload verification and user responsibility
+### Upload verification
+
+For TIFFs the connector also calculates a per-resource image checksum. An existing image
+with changed descriptive metadata (such as credits or rights) can receive a metadata
+update on the matching archive asset. A change to a pixel, page order, dimensions,
+sample depth, colour model, alpha, orientation or embedded ICC profile produces a
+different image checksum. Different resources continue to use the whole-file duplicate check.
+
+New rows distinguish pending deliveries, confirmed archive files and local replacement
+images. The recorded upload time also identifies the archived original for later metadata
+updates when ResourceSpace holds a small replacement image.
+
+The v1 format uses names such as `srgb`, a fixed channel order, and unsigned samples in
+8-bit or big-endian 16-bit representation. It hashes these decoded samples per page
+and combines their digests with the image properties in page order. Lossless TIFF
+recompression preserves this checksum. The connector reads ordinary 8- and 16-bit
+TIFFs one row at a time. Tiled images are assembled in bounded batches of rows,
+excluding tile padding. This streaming path limits individual libtiff allocations
+to 32 MiB and processes the pixels in memory. For special layouts requiring ImageMagick colour
+conversion, the connector permits a full decode of a single page up to one megapixel.
+Before uploading, the connector checks Imagick's TIFF support and loads libtiff through FFI.
+A failed check stops the upload run. The scheduled job records the error in `offloadlog.txt`.
+If the connector cannot compare an individual TIFF (for example a floating-point image), it logs the reason
+and uses the whole-file MD5. A historical image checksum can be filled in automatically
+when the exact previously uploaded bytes are available again for the same resource.
 
 The connector records the full-file MD5 of the exact file uploaded to meemoo, linked
 to its ResourceSpace resource ID. The OAI-PMH preservation MD5 must match an uploaded
@@ -160,33 +192,39 @@ checksum for that same resource before the record is linked or finalized. The ar
 must also report completion before normal offload finalization proceeds. Missing,
 invalid, unknown or other-resource MD5s still prevent finalization.
 
-The current ResourceSpace original is not downloaded again to compare its MD5 or pixels
-before replacement. This also applies to historical uploads, kept originals, the final
-cursor check, and `Offloaded now delete original`. Licence or credit edits that rewrite
-embedded metadata therefore do not prevent a correctly archived upload from completing.
+Before automatic finalization the connector checks the ResourceSpace file modification
+time against the upload receipt. If the file may have changed, the timestamp is unavailable,
+or an old failed delivery is being recovered, the connector reads the current original.
+It checks the whole-file MD5 first and, if necessary, the TIFF image checksum.
+A match allows normal completion even if embedded credits have changed.
 
-**Users are responsible for not replacing or changing the actual file contents between
-upload and offload completion.** The connector does not detect such changes. If several
-upload MD5s are stored for a resource, any matching completed archived version can
-finalize it; it does not prove that this is the latest version still in ResourceSpace.
-This tradeoff was explicitly accepted by the operator. The expected filename, offload
-time, final status, links and successful replacement are still checked where required.
+If meemoo confirms the previous scan and ResourceSpace now holds a different scan,
+the connector keeps the new original and returns the resource to its requested offload
+mode. The next upload run sends the new scan. Only its confirmation permits automatic
+replacement with a JPEG. If the images cannot be compared reliably, the connector keeps
+the original and records a warning in the ResourceSpace offload error field and the log.
+It removes the temporary download after each check.
 
-This verification needs no pixel fingerprint, Imagick dependency or database migration.
-The existing extension allowlist is unchanged; hashing uploaded bytes introduces no
-image-decoder restrictions on TIFF bit depth or BigTIFF containers. Verification of the
-small replacement image itself remains in place.
+For historical pending uploads, the stored ResourceSpace MD5 can identify an existing
+receipt. With `Offloaded now delete original` the connector reads the current
+ResourceSpace original immediately before replacement. Its file MD5 or TIFF image
+checksum must match an upload for this resource that a linked meemoo record confirms
+as complete. If verification fails, the connector keeps the original and the requested
+status and records the reason in `Offload error`.
+The processor can verify an already linked asset directly if it predates the harvest
+window. The expected filename, offload time, final status, links and replacement checks
+continue to apply.
 
 Run the offline regression checks (no external services or credentials are used):
 
 ```bash
 php tests/process_offloaded_partial_harvest.php
 php tests/offload_upload_verification.php
+php tests/tiff_image_checksum.php
 ```
 
-The upload/persistence test additionally requires PHP's `sqlite3` extension. Both tests
-use fake ResourceSpace/OAI/FTP boundaries and local data only; they do not load live
-connector configuration or credentials.
+The upload and processing tests use SQLite and local service fixtures. The TIFF test
+includes a fixed reference checksum and examples with changed image data and metadata.
 
 For a manual run with live, timed progress information, use:
 

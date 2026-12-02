@@ -24,7 +24,9 @@ namespace {
     use App\ResourceSpace\ResourceSpace;
     use App\Util\OaiPmhApiUtil;
     use App\Util\RestApi;
+    use Doctrine\DBAL\DriverManager;
     use Doctrine\ORM\EntityManager;
+    use Doctrine\ORM\ORMSetup;
     use Phpoaipmh\Endpoint;
     use Phpoaipmh\Exception\HttpException;
     use Phpoaipmh\Exception\OaipmhException;
@@ -68,6 +70,15 @@ namespace {
         public array $requests = [];
 
         public function __construct(private Closure $respond) {}
+        public array $linked = [];
+        public function getRecord($identifier, $metadataPrefix)
+        {
+            if (!isset($this->linked[$identifier])) {
+                throw new RuntimeException('Unknown fixture record.');
+            }
+            return new SimpleXMLElement('<OAI-PMH><GetRecord>' . preg_replace('/<\?xml[^>]*\?>/', '', $this->linked[$identifier]->asXML())
+                . '</GetRecord></OAI-PMH>');
+        }
 
         public function listRecords($metadataPrefix, $from = null, $until = null, $set = null, $resumptionToken = null)
         {
@@ -91,7 +102,7 @@ namespace {
             (new ReflectionProperty(ResourceSpace::class, 'allImageTypes'))->setValue($this, ['hpr']);
             foreach ($ids as $id) {
                 $this->metadata[$id] = [
-                    'status' => 'pending', 'originalfilename' => $id . '.tif',
+                    'status' => 'pending', 'originalfilename' => $id . '.tif', 'md5checksum' => ARCHIVED_MD5,
                     'publisher' => 'FOMU', 'offload_time' => '2026-08-25 12:00:00',
                 ];
             }
@@ -105,6 +116,14 @@ namespace {
         }
 
         public function getResourceFieldDataAsAssocArray($data): array { return $data; }
+        public function getFileModified(int $id): ?int { return 1; }
+        public function getResourceUrl($id, $extension): mixed { throw new LogicException('This fixture has no downloadable original.'); }
+        public function getAllResources($search): mixed { return $this->getResourcesChunk($search, 0, PHP_INT_MAX)['data']; }
+        public function getResourceMetadataIfFieldContains($id, $fieldName, $filter, ?bool &$requestFailed = null): ?array
+        {
+            $data = $this->getRawResourceFieldData($id, $requestFailed);
+            return !$requestFailed && in_array($data[$fieldName] ?? '', $filter, true) ? $data : null;
+        }
 
         public function updateFieldVerified($id, $field, $value, $attempts = 3): bool
         {
@@ -126,11 +145,14 @@ namespace {
 
         public function getOriginalFileMd5($id, string $extension, bool $requireValidImage = false): ?string
         {
-            throw new LogicException('The processor must not download the current original for comparison.');
+            throw new LogicException('An unchanged fixture file should not be downloaded.');
         }
 
-        public function replaceOriginal($id, $originalFilename, $entityManager): array
+        public function replaceOriginal($id, $originalFilename, $entityManager, ?callable $verifyCurrentOriginal = null): array
         {
+            if ($verifyCurrentOriginal !== null && ($error = $verifyCurrentOriginal()) !== null) {
+                return ['status' => false, 'message' => $error];
+            }
             $this->replaced[] = (string) $id;
             $this->metadata[$id]['originalfilename'] = $id . 'hpr_' . pathinfo($originalFilename, PATHINFO_FILENAME) . '.jpg';
             return ['status' => true, 'message' => 'Fixture replacement verified.'];
@@ -215,7 +237,7 @@ namespace {
             'restApi' => (new ReflectionClass(RestApi::class))->newInstanceWithoutConstructor(),
             'resourcesProcessed' => [], 'resourcesSeen' => [], 'resourceArchiveStatuses' => [],
             'observedArchiveStatuses' => [], 'md5VerifiedResourceIds' => [], 'resourceChecksumMismatches' => [],
-            'knownOffloadChecksumsByResource' => array_fill_keys($ids, [ARCHIVED_MD5 => true]),
+            'knownOffloadChecksumsByResource' => array_fill_keys($ids, [ARCHIVED_MD5 => []]),
         ] as $name => $item) {
             property($command, $name, $item);
         }
@@ -265,6 +287,76 @@ namespace {
     }
 
     $tests = [];
+
+    $tests['late missing, unfinished and mismatching deliveries stay Pending and warn only once'] = function (): void {
+        [$command, $rs] = fixtureCommand(['1901', '1902', '1903', '1904']);
+        property($command, 'pendingProcessingGraceSeconds', 720 * 3600);
+        $rs->metadata['1902']['status'] = 'pending_keep';
+        foreach ($rs->metadata as &$meta) {
+            $meta['offload_time'] = gmdate(DATE_ATOM, time() - 50 * 86400);
+        }
+        unset($meta);
+        $rs->metadata['1904']['offload_time'] = gmdate(DATE_ATOM, time() - 86400);
+        $endpoint = new FixtureEndpoint(fn() => new FixtureRecords([record('1902', 'in_progress'), record('1903', 'completed', str_repeat('b', 32))]));
+        runHarvest($command, ['FOMU' => $endpoint], '2026-08-26 00:00:00', '2026-08-26 00:00:00');
+        ob_start();
+        invoke($command, 'processMissingResources', ['FOMU'], 'publisher');
+        $log = ob_get_clean();
+        check(substr_count($log, 'WARNING at resource') === 3 && !value($command, 'processError')
+            && !isset($rs->metadata['1904']['error']), 'Only overdue deliveries should receive a warning.');
+        foreach (['1901' => 'pending', '1902' => 'pending_keep', '1903' => 'pending'] as $id => $status) {
+            check($rs->metadata[$id]['status'] === $status && str_contains($rs->metadata[$id]['error'], 'after 30 days.')
+                && str_contains($log, 'WARNING at resource ' . $id . ': ' . $rs->metadata[$id]['error']),
+                'The log and ResourceSpace must show the same 30-day warning while the resource stays Pending.');
+            $rs->metadata[$id]['error'] = '2026-10-01 12:00:00 - ' . $rs->metadata[$id]['error'];
+        }
+        ob_start();
+        invoke($command, 'processMissingResources', ['FOMU'], 'publisher');
+        check(!str_contains(ob_get_clean(), 'WARNING at resource'), 'The timestamped warning must remain quiet on the next run.');
+        $late = new FixtureEndpoint(fn() => new FixtureRecords([record('1902')]));
+        runHarvest($command, ['FOMU' => $late], '2026-10-15 00:00:00', '2026-10-15 00:00:00');
+        check($rs->metadata['1902']['status'] === 'offloaded_keep' && $rs->metadata['1902']['error'] === ''
+            && isset($rs->metadata['1902']['asset_url']), 'A valid late confirmation must link the file and clear the old warning.');
+    };
+
+    $tests['only the outstanding file can close a new delivery even with old archive links'] = function (): void {
+        [$command, $rs] = fixtureCommand(['1905']);
+        $rs->metadata['1905']['status'] = 'pending_keep';
+        $current = str_repeat('b', 32);
+        $rs->metadata['1905']['md5checksum'] = $current;
+        $rs->metadata['1905']['asset_url'] = "https://fixture.invalid/data/FOMU/older\n\nhttps://fixture.invalid/data/FOMU/newer";
+        property($command, 'awaitingConfirmation', [1905 => [$current => 1000]]);
+        property($command, 'knownOffloadChecksumsByResource', [1905 => [ARCHIVED_MD5 => [], $current => ['file_state' => 'pending']]]);
+        property($command, 'pendingProcessingGraceSeconds', 720 * 3600);
+        $db = DriverManager::getConnection(['driver' => 'sqlite3', 'memory' => true]);
+        $db->executeStatement('CREATE TABLE file_checksums (resource_id INT, file_checksum CHAR(32), uploaded_at BIGINT, file_state VARCHAR(16))');
+        $db->insert('file_checksums', ['resource_id' => 1905, 'file_checksum' => $current, 'uploaded_at' => 1000, 'file_state' => 'pending']);
+        property($command, 'entityManager', new EntityManager($db, ORMSetup::createAttributeMetadataConfiguration([], true)));
+        $endpoint = new FixtureEndpoint(fn() => new FixtureRecords([record('1905', 'completed', ARCHIVED_MD5, 'older')]));
+        runHarvest($command, ['FOMU' => $endpoint], '2026-08-26 00:00:00', '2026-08-26 00:00:00');
+        check($rs->metadata['1905']['status'] === 'pending_keep' && !isset($rs->metadata['1905']['image_url']),
+            'An older completed version must not link or close a newer delivery.');
+        $endpoint->linked['older'] = record('1905', 'completed', ARCHIVED_MD5, 'older');
+        $endpoint->linked['newer'] = record('1905', 'completed', $current, 'newer');
+        ob_start();
+        invoke($command, 'processMissingResources', ['FOMU'], 'publisher');
+        ob_end_clean();
+        check($rs->metadata['1905']['status'] === 'offloaded_keep' && str_ends_with($rs->metadata['1905']['image_url'], 'media-newer')
+            && $db->fetchOne('SELECT file_state FROM file_checksums') === 'archived',
+            'An existing link outside the date window must pass the normal ID, MD5 and completion checks before clearing its receipt.');
+
+        // Model a successful new delivery whose Pending write failed before the processor ran.
+        $db->executeStatement("UPDATE file_checksums SET file_state = 'pending', uploaded_at = 2000");
+        property($command, 'awaitingConfirmation', [1905 => [$current => 2000]]);
+        $rs->metadata['1905']['error'] = 'Could not write Pending.';
+        $rs->metadata['1905']['md5checksum'] = ARCHIVED_MD5;
+        $confirmed = new FixtureEndpoint(fn() => new FixtureRecords([record('1905', 'completed', $current, 'newer')]));
+        runHarvest($command, ['FOMU' => $confirmed], '2026-10-15 00:00:00', '2026-10-15 00:00:00');
+        check($rs->metadata['1905']['offload_time'] === gmdate('Y-m-d\TH:i:s\Z', 2000)
+            && $rs->metadata['1905']['md5checksum'] === $current && $rs->metadata['1905']['error'] === ''
+            && $db->fetchOne('SELECT file_state FROM file_checksums') === 'archived',
+            'A receipt must repair stale ResourceSpace fields even when they still describe the previous delivery.');
+    };
 
     $tests['broken second preserves parent records and processes both halves'] = function (): void {
         [$command, $rs] = fixtureCommand(['101', '102', '103']);
@@ -341,7 +433,7 @@ namespace {
         }
     };
 
-    $tests['uploaded archive MD5 and completion checks remain enforced without comparing current bytes'] = function (): void {
+    $tests['unchanged files require a completed archive record with the uploaded MD5'] = function (): void {
         [$command, $rs] = fixtureCommand(['601', '602', '603', '604']);
         $endpoint = new FixtureEndpoint(fn() => new FixtureRecords([
             record('601', 'completed', str_repeat('b', 32)), record('602', 'in_progress'),
@@ -351,7 +443,7 @@ namespace {
         check($rs->replaced === ['603', '604'], 'Completed records with matching upload MD5s must finalize without downloading current originals.');
         check($rs->metadata['601']['status'] === 'pending' && !isset($rs->metadata['601']['asset_url']), 'An unverified ID must never be linked.');
         check($rs->metadata['602']['status'] === 'pending', 'In-progress records must not be finalized.');
-        check($rs->metadata['603']['status'] === 'offloaded', 'Current-original byte comparison is intentionally not required.');
+        check($rs->metadata['603']['status'] === 'offloaded', 'An unchanged original should complete normally.');
     };
 
     $tests['deduplication retains different statuses and assets for the same resource'] = function (): void {
@@ -440,16 +532,16 @@ namespace {
         }
     };
 
-    $tests['kept originals accept archived upload history without checking the current version'] = function (): void {
+    $tests['unchanged kept originals complete on their recorded archive upload'] = function (): void {
         [$command, $rs] = fixtureCommand(['1301']);
         $rs->metadata['1301']['status'] = 'pending_keep';
         $currentMd5 = str_repeat('b', 32);
         $rs->metadata['1301']['md5'] = $currentMd5;
-        property($command, 'knownOffloadChecksumsByResource', ['1301' => [ARCHIVED_MD5 => true, $currentMd5 => true]]);
+        property($command, 'knownOffloadChecksumsByResource', ['1301' => [ARCHIVED_MD5 => [], $currentMd5 => []]]);
         $expected = snapshot($command);
         harvestWithGap($command, [record('1301')]);
         check($rs->metadata['1301']['status'] === 'offloaded_keep', 'A completed known upload must finalize even when the current MD5 field differs.');
-        check(reconcileCursor($command, $expected), 'The accepted policy checks archive identity and final metadata, not current bytes.');
+        check(reconcileCursor($command, $expected), 'The unchanged, retained original should permit cursor advancement.');
     };
 
     $tests['never uploaded validation failures do not count as outstanding uploads'] = function (): void {
@@ -495,7 +587,7 @@ namespace {
         check(!reconcileCursor($command, $expected), 'A manual status change cannot stand in for checksum-verified processing evidence.');
     };
 
-    $tests['all completion modes leave original content changes to the user'] = function (): void {
+    $tests['both completion modes accept an unchanged original'] = function (): void {
         foreach ([true, false] as $keepOriginal) {
             [$command, $rs] = fixtureCommand(['1701']);
             if ($keepOriginal) {
@@ -523,16 +615,16 @@ namespace {
     $tests['historical upload checksums remain usable for their resource'] = function (): void {
         [$command, $rs] = fixtureCommand(['1703']);
         $newMd5 = str_repeat('b', 32);
-        property($command, 'knownOffloadChecksumsByResource', ['1703' => [ARCHIVED_MD5 => true, $newMd5 => true]]);
+        property($command, 'knownOffloadChecksumsByResource', ['1703' => [ARCHIVED_MD5 => [], $newMd5 => []]]);
         $rs->metadata['1703']['md5'] = $newMd5;
         $expected = snapshot($command);
         harvestWithGap($command, [record('1703')]);
-        check($rs->replaced === ['1703'] && reconcileCursor($command, $expected), 'A known archived upload can finalize; choosing not to compare a newer original is intentional.');
+        check($rs->replaced === ['1703'] && reconcileCursor($command, $expected), 'A known historical upload can finalize an unchanged original.');
     };
 
     $tests['a checksum uploaded for another resource cannot approve this resource'] = function (): void {
         [$command, $rs] = fixtureCommand(['1704']);
-        property($command, 'knownOffloadChecksumsByResource', ['1704' => [str_repeat('c', 32) => true], '9999' => [ARCHIVED_MD5 => true]]);
+        property($command, 'knownOffloadChecksumsByResource', ['1704' => [str_repeat('c', 32) => []], '9999' => [ARCHIVED_MD5 => []]]);
         harvestWithGap($command, [record('1704')]);
         check($rs->replaced === [] && !isset($rs->metadata['1704']['asset_url']), 'Resource ID and uploaded MD5 must match together.');
     };

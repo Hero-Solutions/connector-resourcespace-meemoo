@@ -21,81 +21,84 @@ final class DownloadController extends AbstractController
     #[Route('/download/{publisher}/{id}', name: 'download', methods: ['GET'])]
     public function download(string $publisher, string $id): Response
     {
-        $downloadUrl = null;
-
         $exports = $this->em->createQueryBuilder()
             ->select('i')
             ->from(Export::class, 'i')
-            ->where('i.id = :id')
+            ->where('i.publisher = :publisher')
+            ->andWhere('i.id = :id')
             ->andWhere('i.status <> 2')
+            ->setParameter('publisher', $publisher)
             ->setParameter('id', $id)
+            ->orderBy('i.status', 'DESC')
+            ->addOrderBy('i.expires', 'DESC')
             ->getQuery()
             ->getResult();
 
         foreach ($exports as $export) {
             if ($export->getStatus() === 1) {
-                if ($export->getExpires() > new DateTime()) {
-                    $downloadUrl = $export->getDownloadUrl();
-                } else {
-                    $export->setStatus(2);
-                    $this->em->flush();
+                $url = $export->getDownloadUrl();
+                $expires = $export->getExpires();
+                if ($url !== null && $url !== '' && $expires !== null && $expires > new DateTime()) {
+                    return $this->downloadReadyResponse($url);
                 }
-            } else {
-                $restApi = new RestApi($this->params);
-                $response = $restApi->checkExportJobStatus($publisher, $export->getJobId());
-
-                if ($response['success'] === false) {
-                    return new Response($response['message'], Response::HTTP_BAD_REQUEST);
-                }
-
-                if (!str_contains($response['message'], 'ExportJobId')) {
-                    return new Response(
-                        'Something went wrong. Please report the following error to the system administrator: '
-                        . $response['message'],
-                        Response::HTTP_INTERNAL_SERVER_ERROR
-                    );
-                }
-
-                $job = json_decode($response['message']);
-                $status = $job->Status ?? null;
-
-                return match ($status) {
-                    'Completed' => $this->handleCompletedJob($export, $job),
-                    'Waiting'   => $this->refreshResponse(
-                        'Download request of the original image is still pending, please wait...'
-                    ),
-                    'InProgress'=> $this->refreshResponse(
-                        'Download request of the original image is still pending. Please wait, this may take several minutes.'
-                    ),
-                    default     => new Response(
-                        'Something went wrong. Please report the following error to the system administrator: '
-                        . $response['message'],
-                        Response::HTTP_INTERNAL_SERVER_ERROR
-                    ),
-                };
+                $export->setStatus(2);
+                $this->em->flush();
+                continue;
             }
-        }
 
-        if ($downloadUrl !== null) {
-            return $this->downloadReadyResponse($downloadUrl);
+            $restApi = new RestApi($this->params);
+            $response = $restApi->checkExportJobStatus($publisher, $export->getJobId());
+            if ($response['success'] === false) {
+                return new Response($response['message'], Response::HTTP_BAD_REQUEST);
+            }
+
+            $job = json_decode($response['message']);
+            $status = isset($job->ExportJobId) ? ($job->Status ?? null) : null;
+            if ($status === 'Completed') {
+                $ready = $this->handleCompletedJob($export, $job);
+                if ($ready !== null) {
+                    return $ready;
+                }
+                continue;
+            }
+
+            return match ($status) {
+                'Waiting' => $this->refreshResponse(
+                    'Download request of the original image is still pending, please wait...'
+                ),
+                'InProgress' => $this->refreshResponse(
+                    'Download request of the original image is still pending. Please wait, this may take several minutes.'
+                ),
+                default => new Response(
+                    'Something went wrong. Please report the following error to the system administrator: '
+                    . $response['message'],
+                    Response::HTTP_INTERNAL_SERVER_ERROR
+                ),
+            };
         }
 
         return $this->requestNewExport($publisher, $id);
     }
 
-    private function handleCompletedJob(Export $export, object $job): Response
+    private function handleCompletedJob(Export $export, object $job): ?Response
     {
-        if (!property_exists($job, 'DownloadUrl')) {
+        if (!is_string($job->DownloadUrl ?? null) || $job->DownloadUrl === '') {
             return new Response('Completed job has no download URL.', Response::HTTP_INTERNAL_SERVER_ERROR);
         }
+        $expiryDate = $job->ExpiryDate ?? null;
+        $expires = is_string($expiryDate) && $expiryDate !== '' ? date_create($expiryDate) : false;
+        if ($expires === false) {
+            return new Response('Completed job has no valid expiry date.', Response::HTTP_BAD_GATEWAY);
+        }
 
-        $export->setStatus(1);
+        $expired = $expires <= new DateTime();
+        $export->setStatus($expired ? 2 : 1);
         $export->setDownloadUrl($job->DownloadUrl);
-        $export->setExpires(new DateTime($job->ExpiryDate));
-
+        $export->setExpires($expires);
+        $this->em->persist($export);
         $this->em->flush();
 
-        return $this->downloadReadyResponse($job->DownloadUrl);
+        return $expired ? null : $this->downloadReadyResponse($job->DownloadUrl);
     }
 
     private function requestNewExport(string $publisher, string $id): Response
@@ -107,7 +110,10 @@ final class DownloadController extends AbstractController
             return new Response($response['message'], Response::HTTP_BAD_REQUEST);
         }
 
-        if (!str_contains($response['message'], 'ExportJobId')) {
+        $jobs = json_decode($response['message']);
+        $job = is_array($jobs) ? ($jobs[0] ?? null) : null;
+        $jobId = $job->ExportJobId ?? null;
+        if ((!is_string($jobId) && !is_int($jobId)) || $jobId === '') {
             return new Response(
                 'Something went wrong. Please report the following error to the system administrator: '
                 . $response['message'],
@@ -115,24 +121,22 @@ final class DownloadController extends AbstractController
             );
         }
 
-        $job = json_decode($response['message'])[0];
-        $status = $job->Status ?? null;
-
-        $export = new Export();
-        $export->setPublisher($publisher);
-        $export->setId($id);
-        $export->setJobId($job->ExportJobId);
-        $export->setStatus($status === 'Completed' ? 1 : 0);
-
-        if ($status === 'Completed' && property_exists($job, 'DownloadUrl')) {
-            $export->setDownloadUrl($job->DownloadUrl);
-            $export->setExpires(new DateTime($job->ExpiryDate));
-            $this->em->persist($export);
-            $this->em->flush();
-
-            return $this->downloadReadyResponse($job->DownloadUrl);
+        $export = $this->em->find(Export::class, ['publisher' => $publisher, 'id' => $id, 'jobId' => (string) $jobId]);
+        if ($export === null) {
+            $export = new Export();
+            $export->setPublisher($publisher);
+            $export->setId($id);
+            $export->setJobId((string) $jobId);
         }
 
+        if (($job->Status ?? null) === 'Completed') {
+            return $this->handleCompletedJob($export, $job)
+                ?? new Response('The export service returned an expired download URL.', Response::HTTP_BAD_GATEWAY);
+        }
+
+        $export->setStatus(0);
+        $export->setDownloadUrl(null);
+        $export->setExpires(null);
         $this->em->persist($export);
         $this->em->flush();
 

@@ -6,9 +6,12 @@ use App\Entity\FileChecksum;
 use App\ResourceSpace\ResourceSpace;
 use App\Util\DateTimeUtil;
 use App\Util\OaiPmhApiUtil;
+use App\Util\OffloadLock;
 use App\Util\RestApi;
+use App\Util\XMLUtil;
 use DateTime;
 use DateTimeZone;
+use Doctrine\DBAL\Exception\ConnectionException;
 use Doctrine\ORM\EntityManagerInterface;
 use Exception;
 use Phpoaipmh\Client;
@@ -27,7 +30,6 @@ use Symfony\Component\DependencyInjection\ParameterBag\ParameterBagInterface;
 class ProcessOffloadedResourcesCommand extends Command
 {
     private const OAI_CLOCK_SKEW_SECONDS = 7200;
-    private const DEFAULT_ARCHIVE_MD5_XPATH = 'mets:fileSec/mets:fileGrp/mets:file[@USE="PRESERVATION" and @CHECKSUMTYPE="MD5"]/@CHECKSUM';
 
     private ParameterBagInterface $params;
     private EntityManagerInterface $entityManager;
@@ -41,6 +43,11 @@ class ProcessOffloadedResourcesCommand extends Command
     private bool $processError = false;
     private bool $coverageError = false;
     private bool $allExpectedUploadsFinalized = false;
+    /** Expected full MD5s per resource, with their delivery time if the database receipt is still open. */
+    private array $awaitingConfirmation = [];
+    /** A previous confirmation returned this resource to the upload queue. */
+    private array $queuedNewOriginals = [];
+    private array $collectionEndpoints = [];
     private array $finalizedUploads = [];
     private array $resourcesAwaitingFinalization = [];
     private ?int $resourceIdFilter = null;
@@ -132,6 +139,14 @@ class ProcessOffloadedResourcesCommand extends Command
     // Returns a non-zero exit code when OAI-PMH or ResourceSpace calls failed, so cron notices
     public function process(): int
     {
+        if ($this->dryRun) {
+            return $this->processUploads();
+        }
+        return OffloadLock::run($this->params->get('output_folder'), $this->processUploads(...));
+    }
+
+    private function processUploads(): int
+    {
         $this->resourceSpace = new ResourceSpace($this->params);
         $this->restApi = new RestApi($this->params);
 
@@ -149,6 +164,9 @@ class ProcessOffloadedResourcesCommand extends Command
         $this->md5VerifiedResourceIds = array();
         $this->resourceChecksumMismatches = array();
         $this->knownOffloadChecksumsByResource = null;
+        $this->awaitingConfirmation = [];
+        $this->queuedNewOriginals = [];
+        $this->collectionEndpoints = [];
         $this->allExpectedUploadsFinalized = false;
         $this->finalizedUploads = [];
         $this->resourcesAwaitingFinalization = [];
@@ -169,6 +187,10 @@ class ProcessOffloadedResourcesCommand extends Command
                 return 1;
             }
             $resourceMetadata = $this->resourceSpace->getResourceFieldDataAsAssocArray($rawResourceData);
+            if (!$this->loadKnownOffloadChecksums()) {
+                return 1;
+            }
+            $this->rememberLegacyPendingVersion($this->resourceIdFilter, $resourceMetadata);
             $collection = $resourceMetadata[$collectionKey] ?? '';
             if (!in_array($collection, $collections['values'], true)) {
                 echo 'ERROR: Resource ' . $this->resourceIdFilter . ' has no configured collection.' . PHP_EOL;
@@ -220,14 +242,13 @@ class ProcessOffloadedResourcesCommand extends Command
             $expectedUploads = $this->snapshotOutstandingUploads($collections['values'], $collectionKey);
             $this->verboseLog('Processing OAI-PMH records since ' . $oaiFromDateTime->format(DATE_ATOM) . '.');
             $this->processOaiPmhApi($collections['values'], $oaiFromDateTime, $oaiUntilDateTime);
+            // Even a partial harvest can report the age of an outstanding delivery.
+            // The age alone never establishes a failed transfer.
+            $this->processMissingResources($collections['values'], $collectionKey);
             if ($this->coverageError) {
-                echo 'WARNING: Pending ResourceSpace resources were not marked as missing because the meemoo check was incomplete.' . PHP_EOL;
                 $this->allExpectedUploadsFinalized = $this->verifyAllExpectedUploadsFinalized(
                     $expectedUploads, $collections['values'], $collectionKey
                 );
-            } else {
-                $this->verboseLog('Checking ResourceSpace resources that are still pending.');
-                $this->processMissingResources($collections['values'], $collectionKey);
             }
 
             if ($this->shouldAdvanceLastProcessedTimestamp()) {
@@ -310,6 +331,7 @@ class ProcessOffloadedResourcesCommand extends Command
                             if (($metadata[$collectionKey] ?? '') !== $collection || ($metadata[$statusKey] ?? '') !== $status) {
                                 throw new \RuntimeException('Resource ' . $id . ' changed during the outstanding-upload search.');
                             }
+                            $this->rememberLegacyPendingVersion((int) $id, $metadata);
                             $offloadTime = trim((string) ($metadata[$this->resourceSpaceMetadataFields['offload_timestamp_resource']] ?? ''));
                             if (!in_array($status, $pendingStatuses, true)
                                 && empty($this->knownOffloadChecksumsByResource[$id]) && $offloadTime === '') {
@@ -422,8 +444,7 @@ class ProcessOffloadedResourcesCommand extends Command
                     return false;
                 }
             } else {
-                // Keep the expected filename, but do not re-download or compare its bytes.
-                // Changes to original content during offload are the user's responsibility.
+                // The original was checked before finalization. Here we re-read the final metadata.
                 if ($filename !== $upload['filename']) {
                     echo 'WARNING: Filename changed for finalized upload ' . $id . '; cursor retained.' . PHP_EOL;
                     return false;
@@ -453,7 +474,7 @@ class ProcessOffloadedResourcesCommand extends Command
         $overrideCertificateAuthorityFile = $this->params->get('override_certificate_authority');
         $sslCertificateAuthorityFile = $this->params->get('ssl_certificate_authority_file');
         $oaiPmhApi = $this->params->get('oai_pmh_api');
-        $archiveMd5Xpath = $oaiPmhApi['archive_md5_xpath'] ?? self::DEFAULT_ARCHIVE_MD5_XPATH;
+        $archiveMd5Xpath = $oaiPmhApi['archive_md5_xpath'] ?? XMLUtil::PRESERVATION_MD5_XPATH;
         if (!is_string($archiveMd5Xpath) || trim($archiveMd5Xpath) === '') {
             echo 'ERROR: oai_pmh_api.archive_md5_xpath must be a non-empty XPath.' . PHP_EOL;
             $this->processError = true;
@@ -487,6 +508,7 @@ class ProcessOffloadedResourcesCommand extends Command
                 if ($oaiPmhEndpoint === null) {
                     throw new Exception('Could not connect to the OAI-PMH endpoint.');
                 }
+                $this->collectionEndpoints[$collection] = $oaiPmhEndpoint;
             }
             catch(\Throwable $e) {
                 echo 'OAI-PMH error (3) at collection ' . $collection . ': ' . $e . PHP_EOL;
@@ -843,7 +865,7 @@ class ProcessOffloadedResourcesCommand extends Command
             }
         }
 
-        $archivedMd5 = $this->extractSingleMd5($record, $archiveMd5Xpath);
+        $archivedMd5 = XMLUtil::preservationMd5($record, $archiveMd5Xpath);
         $resourceIds = $record->xpath($resourceIdXpath);
         if (!is_array($resourceIds)) {
             return [];
@@ -880,12 +902,21 @@ class ProcessOffloadedResourcesCommand extends Command
 
         try {
             $this->knownOffloadChecksumsByResource = [];
-            $storedChecksums = $this->entityManager->getRepository(FileChecksum::class)->findAll();
-            foreach ($storedChecksums as $storedChecksum) {
-                $resourceId = (string) $storedChecksum->getResourceId();
-                $checksum = strtolower(trim($storedChecksum->getFileChecksum()));
+            $rows = $this->entityManager->getConnection()->iterateAssociative(
+                'SELECT resource_id, file_checksum, file_state, uploaded_at, source_file_modified, tiff_image_md5_v1
+                 FROM file_checksums WHERE file_state IS NULL OR file_state <> ?', [FileChecksum::REPLACEMENT]
+            );
+            foreach ($rows as $receipt) {
+                $resourceId = (string) $receipt['resource_id'];
+                $checksum = strtolower(trim($receipt['file_checksum']));
                 if (preg_match('/^[0-9a-f]{32}$/', $checksum) === 1) {
-                    $this->knownOffloadChecksumsByResource[$resourceId][$checksum] = true;
+                    $this->knownOffloadChecksumsByResource[$resourceId][$checksum] = $receipt;
+                    if (in_array($receipt['file_state'], [FileChecksum::PENDING, FileChecksum::VERIFY_PENDING], true)) {
+                        $this->awaitingConfirmation[$resourceId][$checksum] = $receipt['uploaded_at'] === null ? false : (int) $receipt['uploaded_at'];
+                    }
+                    if ($receipt['file_state'] === FileChecksum::NEW_ORIGINAL) {
+                        $this->queuedNewOriginals[$resourceId] = true;
+                    }
                 }
             }
         } catch (\Throwable $e) {
@@ -898,6 +929,22 @@ class ProcessOffloadedResourcesCommand extends Command
         }
 
         return true;
+    }
+
+    private function rememberLegacyPendingVersion(int $id, array $metadata): void
+    {
+        if (!empty($this->awaitingConfirmation[$id]) || isset($this->queuedNewOriginals[$id])) {
+            return;
+        }
+        $values = $this->offloadStatusField['values'];
+        $md5 = strtolower(trim((string) ($metadata['md5checksum'] ?? '')));
+        $status = $metadata[$this->offloadStatusField['key']] ?? '';
+        $recoverDelivery = in_array($status, [$values['offload_failed'], $values['offload_failed_but_keep_original']], true)
+            && $this->resourceSpace->isUnresolvedDeliveryError($id, $metadata[$this->resourceSpaceMetadataFields['offload_error']] ?? '');
+        if (isset($this->knownOffloadChecksumsByResource[$id][$md5])
+            && ($recoverDelivery || in_array($status, [$values['offload_pending'], $values['offload_pending_but_keep_original']], true))) {
+            $this->awaitingConfirmation[$id][$md5] = false;
+        }
     }
 
     private function processHarvestedRecord(array $harvestedRecord, array $completedStatuses): void
@@ -927,6 +974,14 @@ class ProcessOffloadedResourcesCommand extends Command
                 $this->resourceChecksumMismatches[$resourceId] = $message;
                 echo 'WARNING: ' . $message . ' The record was not linked to ResourceSpace.' . PHP_EOL;
             }
+            return;
+        }
+        if (!empty($this->awaitingConfirmation[$resourceId]) && !isset($this->awaitingConfirmation[$resourceId][$archivedMd5])) {
+            $this->verboseLog('Resource ' . $resourceId . ' is awaiting a newer delivery; skipping this older archive version.');
+            return;
+        }
+        if (isset($this->queuedNewOriginals[$resourceId]) && empty($this->awaitingConfirmation[$resourceId])) {
+            // The new original has no delivery yet. Replayed records all belong to older uploads.
             return;
         }
         $this->md5VerifiedResourceIds[$resourceId] = true;
@@ -986,6 +1041,26 @@ class ProcessOffloadedResourcesCommand extends Command
                         );
                     } else {
                         $statusKey = $this->offloadStatusField['key'];
+                        $sentAt = $this->awaitingConfirmation[$resourceId][$archivedMd5] ?? false;
+                        if (is_int($sentAt) && !$this->dryRun) {
+                            // FTP succeeded even if writing the receipt to ResourceSpace failed.
+                            $deliveryFields = $this->resourceSpace->getDeliveryFields((int) $resourceId, $resourceMetadata,
+                                $this->resourceSpaceMetadataFields['offload_timestamp_resource'], $sentAt, $archivedMd5);
+                            foreach ($deliveryFields as $field => $value) {
+                                if (($resourceMetadata[$field] ?? '') !== $value && !$this->resourceSpace->updateFieldVerified($resourceId, $field, $value)) {
+                                    $this->failResourceProcessing($resourceId, 'Could not restore delivery field ' . $field . ' in ResourceSpace.',
+                                        $resourceMetadata[$this->resourceSpaceMetadataFields['offload_error']] ?? '');
+                                    return;
+                                }
+                                $resourceMetadata[$field] = $value;
+                            }
+                            // The previous version can still show as Offloaded after a failed Pending write.
+                            $values = $this->offloadStatusField['values'];
+                            $status = $resourceMetadata[$statusKey] ?? '';
+                            if ($status === $values['offloaded'] || $status === $values['offloaded_but_keep_original']) {
+                                $resourceMetadata[$statusKey] = $values[$status === $values['offloaded'] ? 'offload_pending' : 'offload_pending_but_keep_original'];
+                            }
+                        }
 
                         $updatedAssetUrl = false;
                         $updatedImageUrl = false;
@@ -1041,6 +1116,9 @@ class ProcessOffloadedResourcesCommand extends Command
                                 if ($safetyError !== null) {
                                     $this->failResourceProcessing($resourceId, $safetyError,
                                         $resourceMetadata[$this->resourceSpaceMetadataFields['offload_error']] ?? '');
+                                    return;
+                                }
+                                if (!$this->canFinalizeOriginal((int) $resourceId, $resourceMetadata, $archivedMd5)) {
                                     return;
                                 }
                             }
@@ -1110,6 +1188,18 @@ class ProcessOffloadedResourcesCommand extends Command
                             ], true)
                             && empty($resourceMetadata[$this->resourceSpaceMetadataFields['offload_error']])
                         ))) {
+                            $receiptState = $knownChecksums[$archivedMd5]['file_state'] ?? null;
+                            if (is_int($sentAt) || in_array($receiptState, [FileChecksum::PENDING, FileChecksum::VERIFY_PENDING], true)
+                                || isset($this->queuedNewOriginals[$resourceId])) {
+                                if (!$this->setConfirmedDeliveryState((int) $resourceId, $archivedMd5, FileChecksum::ARCHIVED)) {
+                                    return;
+                                }
+                                $this->knownOffloadChecksumsByResource[$resourceId][$archivedMd5]['file_state'] = FileChecksum::ARCHIVED;
+                                unset($this->queuedNewOriginals[$resourceId]);
+                                // Keep the expected version in memory for the rest of this harvest.
+                                // An older record may appear later in the same response.
+                                $this->awaitingConfirmation[$resourceId][$archivedMd5] = false;
+                            }
                             unset($this->resourcesAwaitingFinalization[$resourceId]);
                             if ($updatedStatus) {
                                 // Unlike resourcesProcessed, this is written only after every
@@ -1158,6 +1248,101 @@ class ProcessOffloadedResourcesCommand extends Command
 
                     }
                 }
+    }
+
+    private function canFinalizeOriginal(int $id, array $metadata, string $md5): bool
+    {
+        $values = $this->offloadStatusField['values'];
+        $statusKey = $this->offloadStatusField['key'];
+        $status = $metadata[$statusKey];
+        $failed = in_array($status, [$values['offload_failed'], $values['offload_failed_but_keep_original']], true);
+        $errorField = $this->resourceSpaceMetadataFields['offload_error'];
+        $error = $metadata[$errorField] ?? '';
+        $receipt = $this->knownOffloadChecksumsByResource[$id][$md5];
+        $sentAt = $this->awaitingConfirmation[$id][$md5] ?? false;
+        $storedMd5 = strtolower(trim($metadata['md5checksum'] ?? ''));
+        $receipt['file_checksum'] = $md5;
+        $receipt['uploaded_at'] ??= $sentAt ?: null;
+        if ($receipt['uploaded_at'] === null && $storedMd5 === $md5) {
+            $receipt['uploaded_at'] = strtotime($metadata[$this->resourceSpaceMetadataFields['offload_timestamp_resource']] ?? '') ?: null;
+        }
+        $receipt['file_state'] ??= null;
+
+        // A historic timeout can be confirmed before the upload task gets to restore it.
+        $unidentifiedTimeout = $failed && !is_int($sentAt) && $this->resourceSpace->isUnresolvedDeliveryError($id, $error)
+            && $storedMd5 !== $md5;
+        $matches = null;
+        if (!$unidentifiedTimeout) {
+            $forceCheck = $failed || $receipt['file_state'] === FileChecksum::VERIFY_PENDING;
+            $fileModified = $forceCheck ? null : $this->resourceSpace->getFileModified($id);
+            $matches = $this->resourceSpace->originalMatchesUpload($id, $metadata['originalfilename'], $receipt, $fileModified);
+        }
+        if ($matches === true) {
+            return true;
+        }
+        // Keep verifying this receipt across retries, even if a ResourceSpace write fails.
+        if (!$unidentifiedTimeout && $receipt['file_state'] !== FileChecksum::VERIFY_PENDING) {
+            $sentAt = $receipt['uploaded_at'] === null ? null : (int) $receipt['uploaded_at'];
+            if (!$this->setConfirmedDeliveryState($id, $md5, FileChecksum::VERIFY_PENDING, $sentAt)) {
+                return false;
+            }
+            $this->knownOffloadChecksumsByResource[$id][$md5]['file_state'] = FileChecksum::VERIFY_PENDING;
+            $this->awaitingConfirmation[$id][$md5] = $sentAt ?? false;
+        }
+        if ($matches === null) {
+            $this->resourcesAwaitingFinalization[$id]['reason'] = ResourceSpace::ORIGINAL_UNVERIFIED;
+            if (!$this->resourceSpace->warnUnverifiedOriginal($id, $errorField, $error)) {
+                $this->processError = true;
+            }
+            return false;
+        }
+
+        $keepOriginal = in_array($status, [$values['offload_but_keep_original'], $values['offload_pending_but_keep_original'],
+            $values['offload_failed_but_keep_original']], true);
+        $ready = $values[$keepOriginal ? 'offload_but_keep_original' : 'offload'];
+        if (!$this->clearProcessingError($id, $error)) {
+            return false;
+        }
+        if (!$this->resourceSpace->updateFieldVerified($id, $statusKey, $ready)) {
+            $this->failResourceProcessing($id, 'Could not queue the new ResourceSpace original for offload.');
+            return false;
+        }
+        if ($this->setConfirmedDeliveryState($id, $md5, FileChecksum::NEW_ORIGINAL)) {
+            $this->knownOffloadChecksumsByResource[$id][$md5]['file_state'] = FileChecksum::NEW_ORIGINAL;
+            $this->queuedNewOriginals[$id] = true;
+            unset($this->awaitingConfirmation[$id], $this->resourcesAwaitingFinalization[$id]);
+            echo 'Resource ' . $id . ': meemoo confirmed the previous file. The new original is queued for offload.' . PHP_EOL;
+        }
+        return false;
+    }
+
+    private function setConfirmedDeliveryState(int $resourceId, string $md5, string $state, ?int $sentAt = null): bool
+    {
+        $db = $this->entityManager->getConnection();
+        $match = 'file_checksum = ?';
+        $parameters = [$state, $sentAt, $resourceId, $md5];
+        if ($state === FileChecksum::ARCHIVED) {
+            // Close the handoff from the previous version together with this delivery.
+            $match = '(file_checksum = ? OR file_state = ?)';
+            $parameters[] = FileChecksum::NEW_ORIGINAL;
+        }
+        // The database connection can expire during a large harvest. The update is idempotent.
+        for ($attempt = 1; $attempt <= 2; $attempt++) {
+            try {
+                $db->executeStatement(
+                    'UPDATE file_checksums SET file_state = ?, uploaded_at = COALESCE(uploaded_at, ?) WHERE resource_id = ? AND ' . $match,
+                    $parameters
+                );
+                return true;
+            } catch (ConnectionException $e) {
+                $db->close();
+                if ($attempt === 2) {
+                    $this->failResourceProcessing($resourceId, 'Could not confirm the delivery in the connector database.');
+                    $this->verboseLog($e->getMessage());
+                }
+            }
+        }
+        return false;
     }
 
     private function reportTargetedResourceStatus(int $resourceId): void
@@ -1232,25 +1417,6 @@ class ProcessOffloadedResourcesCommand extends Command
         }
 
         return null;
-    }
-
-    private function extractSingleMd5($record, string $xpath): ?string
-    {
-        $matches = $record->xpath($xpath);
-        if (!is_array($matches) || $matches === []) {
-            return null;
-        }
-
-        $checksums = [];
-        foreach ($matches as $match) {
-            $checksum = strtolower(trim((string) $match));
-            if (preg_match('/^[0-9a-f]{32}$/', $checksum) !== 1) {
-                return null;
-            }
-            $checksums[$checksum] = true;
-        }
-
-        return count($checksums) === 1 ? array_key_first($checksums) : null;
     }
 
     private function containsUrl(string $storedUrls, string $candidateUrl): bool
@@ -1341,6 +1507,11 @@ class ProcessOffloadedResourcesCommand extends Command
                         continue;
                     }
                     if($resourceMetadata != null) {
+                        // A reused delivery can already have a link older than the OAI date window.
+                        if (!in_array((string) $resourceId, $this->resourcesSeen, true)
+                            && $this->processPreviouslyLinkedDelivery((string) $resourceId, $collection, $resourceMetadata)) {
+                            continue;
+                        }
                         $pendingAgeSeconds = $this->getPendingAgeSeconds($resourceMetadata);
                         if ($pendingAgeSeconds === null) {
                             $this->recordPendingAgeError($resourceId, $resourceMetadata);
@@ -1367,23 +1538,50 @@ class ProcessOffloadedResourcesCommand extends Command
                         }
 
                         $graceHours = (int) ($this->pendingProcessingGraceSeconds / 3600);
-                        if ($checksumMismatch !== null) {
-                            $message = $checksumMismatch;
-                        } else if (in_array($resourceIdString, $this->resourcesSeen, true)) {
-                            $message = 'Meemoo processing did not complete within ' . $graceHours
-                                . ' hours (last archive status: '
-                                . ($archiveStatus === null || $archiveStatus === '' ? 'unknown' : $archiveStatus)
-                                . ').';
-                        } else {
-                            $message = 'No meemoo record was found within ' . $graceHours . ' hours after offload.';
-                        }
-                        $this->failPendingResource($resourceId, $resourceMetadata, $statusKey, $message);
+                        $this->warnOverduePending($resourceId, $resourceMetadata, $graceHours);
                     }
                 }
             }
 
             $this->verboseLog('Finished missing-resource check for ' . $collection . ' (' . $checkedResourceCount . ' resources).');
         }
+    }
+
+    private function processPreviouslyLinkedDelivery(string $id, string $collection, array $metadata): bool
+    {
+        $md5 = strtolower(trim((string) ($metadata['md5checksum'] ?? '')));
+        $urls = trim($metadata[$this->resourceSpaceMetadataFields['meemoo_asset_url']] ?? '');
+        if ($urls === '' || !isset($this->knownOffloadChecksumsByResource[$id][$md5], $this->collectionEndpoints[$collection])) {
+            return false;
+        }
+
+        $config = $this->params->get('oai_pmh_api');
+        foreach (preg_split('/\s+/', $urls) as $url) {
+            $assetId = rawurldecode(basename($url));
+            try {
+                $response = $this->collectionEndpoints[$collection]->getRecord($assetId, $config['metadata_prefix']);
+                $record = $response->GetRecord->record;
+                if (!isset($record->metadata) || trim((string) $record->header->identifier) !== $assetId) {
+                    continue;
+                }
+                $records = $this->extractHarvestedRecords($collection, $assetId,
+                    $record->metadata->children($config['namespace'], true),
+                    $config['resource_data_xpath'] . '/' . $config['resourcespace_id'], $config['media_id_xpath'],
+                    $config['archive_status_xpath'], $config['archive_md5_xpath'] ?? XMLUtil::PRESERVATION_MD5_XPATH);
+            } catch (\Exception $e) {
+                $this->verboseLog('Could not verify linked archive record ' . $assetId . ': ' . $e->getMessage());
+                continue;
+            }
+            foreach ($records as $candidate) {
+                if ($candidate['resource_id'] === $id && $candidate['archive_md5'] === $md5) {
+                    $this->processHarvestedRecord($candidate, $config['completed_status']);
+                    if (in_array($id, $this->resourcesProcessed, true)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private function getPendingAgeSeconds(array $resourceMetadata): ?int
@@ -1425,33 +1623,26 @@ class ProcessOffloadedResourcesCommand extends Command
         }
     }
 
-    private function failPendingResource($resourceId, array $resourceMetadata, string $statusKey, string $message): void
+    private function warnOverduePending($resourceId, array $resourceMetadata, int $graceHours): void
     {
-        echo 'ERROR at resource ' . $resourceId . ': ' . $message . PHP_EOL;
-        $this->processError = true;
-
-        if ($this->dryRun) {
+        $errorField = $this->resourceSpaceMetadataFields['offload_error'];
+        $current = $resourceMetadata[$errorField] ?? '';
+        // An existing error (for example a failed replacement) is more actionable.
+        if (trim((string) $current) !== '') {
             return;
         }
-
-        if (!$this->resourceSpace->updateErrorVerified(
-            $resourceId,
-            $this->resourceSpaceMetadataFields['offload_error'],
-            $message,
-            $resourceMetadata[$this->resourceSpaceMetadataFields['offload_error']] ?? '',
-            true
-        )) {
-            echo 'ERROR at resource ' . $resourceId
-                . ': the pending timeout error could not be written to ResourceSpace.' . PHP_EOL;
-            return;
+        if ($graceHours % 24 === 0) {
+            $days = intdiv($graceHours, 24);
+            $duration = $days . ($days === 1 ? ' day' : ' days');
+        } else {
+            $duration = $graceHours . ($graceHours === 1 ? ' hour' : ' hours');
         }
-
-        $failedStatus = $resourceMetadata[$statusKey] === $this->offloadStatusField['values']['offload_pending_but_keep_original']
-            ? $this->offloadStatusField['values']['offload_failed_but_keep_original']
-            : $this->offloadStatusField['values']['offload_failed'];
-        if (!$this->resourceSpace->updateFieldVerified($resourceId, $statusKey, $failedStatus)) {
-            echo 'ERROR at resource ' . $resourceId
-                . ': the pending resource could not be moved to status "' . $failedStatus . '".' . PHP_EOL;
+        $message = 'Still awaiting archive confirmation after ' . $duration
+            . '. Check this delivery with meemoo. The resource remains Pending.';
+        echo 'WARNING at resource ' . $resourceId . ': ' . $message . PHP_EOL;
+        if (!$this->dryRun && !$this->resourceSpace->updateErrorVerified($resourceId, $errorField, $message, $current, true)) {
+            echo 'ERROR at resource ' . $resourceId . ': could not record the pending warning.' . PHP_EOL;
+            $this->processError = true;
         }
     }
 }

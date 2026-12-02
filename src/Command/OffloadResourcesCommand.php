@@ -2,11 +2,14 @@
 
 namespace App\Command;
 
+use App\Entity\FileChecksum;
 use App\ResourceSpace\ResourceSpace;
 use App\Util\DateTimeUtil;
 use App\Util\FtpUtil;
 use App\Util\OaiPmhApiUtil;
+use App\Util\OffloadLock;
 use App\Util\RestApi;
+use App\Util\TiffImageChecksum;
 use App\Util\XMLUtil;
 use App\Twig\MetadataTemplateExtension;
 use Doctrine\DBAL\Connection;
@@ -146,15 +149,19 @@ class OffloadResourcesCommand extends Command
 
     public function offloadImages(): int
     {
-        $this->init();
-        $this->processCollections();
-        // Preserve non-zero reporting for operational failures. Only incomplete ResourceSpace
-        // search coverage blocks the cursor; individual resources remain available for manual follow-up.
-        return ($this->uploadError
-            || $this->statusUpdateError
-            || $this->metadataUpdateError
-            || $this->searchError
-            || $this->resourceError) ? 1 : 0;
+        if (!$this->forceUpdateMetadata) {
+            TiffImageChecksum::checkRequirements();
+        }
+        $this->outputFolder = $this->params->get('output_folder');
+        if ($this->outputSubFolder !== null && trim($this->outputSubFolder, '/\\') !== '') {
+            $this->outputFolder = rtrim($this->outputFolder, '/\\') . '/' . trim($this->outputSubFolder, '/\\');
+        }
+        return OffloadLock::run($this->outputFolder, function (): int {
+            $this->init();
+            $this->processCollections();
+            return ($this->uploadError || $this->statusUpdateError || $this->metadataUpdateError
+                || $this->searchError || $this->resourceError) ? 1 : 0;
+        });
     }
 
     private function init(): void
@@ -172,17 +179,6 @@ class OffloadResourcesCommand extends Command
             $file = fopen($this->lastTimestampFile, "r") or die("Unable to open file containing last offload timestamp ('" . $this->lastTimestampFile . "').");
             $this->lastOffloadTimestamp = intval(fgets($file));
             fclose($file);
-        }
-
-        $configuredOutputFolder = $this->params->get('output_folder');
-        // Keep the trailing separator when it is the whole path (e.g. an absolute root like '/')
-        $trimmedOutputFolder = rtrim($configuredOutputFolder, '/\\');
-        $this->outputFolder = $trimmedOutputFolder !== '' ? $trimmedOutputFolder : $configuredOutputFolder;
-        if ($this->outputSubFolder !== null && trim($this->outputSubFolder, '/\\') !== '') {
-            $this->outputFolder = rtrim($this->outputFolder, '/\\') . '/' . trim($this->outputSubFolder, '/\\');
-        }
-        if (!is_dir($this->outputFolder)) {
-            mkdir($this->outputFolder, 0777, true);
         }
 
         $this->templateFile = $this->params->get('template_file');
@@ -445,24 +441,10 @@ class OffloadResourcesCommand extends Command
                                     if (!$this->dryRun) {
                                         if ($this->deleteOriginals) {
                                             $originalFilename = $resourceMetadata['originalfilename'] ?? null;
-                                            if (!$this->resourceSpace->isReplacementFilename($resourceId, $originalFilename)) {
-                                                $replacementSafetyError = $this->getManualReplacementSafetyError(
-                                                    $resourceId,
-                                                    $originalFilename,
-                                                    (string) $assetUrl,
-                                                    $collection
-                                                );
-                                                if ($replacementSafetyError !== null) {
-                                                    $this->failResourceFinalization(
-                                                        $resourceId,
-                                                        $replacementSafetyError,
-                                                        $resourceMetadata[$this->errorField] ?? ''
-                                                    );
-                                                    continue;
-                                                }
-                                            }
-
-                                            $result = $this->resourceSpace->replaceOriginal($resourceId, $resourceMetadata['originalfilename'] ?? null, $this->entityManager);
+                                            $result = $this->resourceSpace->replaceOriginal(
+                                                $resourceId, $originalFilename, $this->entityManager,
+                                                fn() => $this->getManualReplacementSafetyError((int) $resourceId, $originalFilename, $assetUrl, $collection)
+                                            );
                                             $replaceMessage = is_string($result['message'] ?? null)
                                                 ? $result['message']
                                                 : json_encode($result['message'] ?? null, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
@@ -497,6 +479,42 @@ class OffloadResourcesCommand extends Command
                         }
 
                         $extension = strtolower(pathinfo($resourceMetadata['originalfilename'], PATHINFO_EXTENSION));
+                        $offloadFile = false;
+                        $fileModifiedTimestampAsString = '';
+                        if(!$this->forceUpdateMetadata) {
+                            // Always offload the file and metadata if offloadstatus is set to 'Offload', 'Offload but keep original', 'Offload failed' or 'Failed but keep original'
+                            if (array_key_exists($this->offloadStatusField['key'], $resourceMetadata)) {
+                                $fieldValue = $resourceMetadata[$this->offloadStatusField['key']];
+                                if ($fieldValue == $this->offloadStatusField['values']['offload'] || $fieldValue == $this->offloadStatusField['values']['offload_but_keep_original'] || $fieldValue == $this->offloadStatusField['values']['offload_failed'] || $fieldValue == $this->offloadStatusField['values']['offload_failed_but_keep_original']) {
+                                    $offloadFile = true;
+                                }
+                            }
+                            if (!$offloadFile) {
+                                // If the file was already offloaded in the past, check when the file was last modified to determine if we need to re-upload it
+                                if (array_key_exists('file_modified', $resourceInfo)) {
+                                    $fileModifiedTimestampAsString = $resourceInfo['file_modified'];
+                                    if (strlen($fileModifiedTimestampAsString) > 0) {
+                                        $fileModifiedTimestamp = strtotime($fileModifiedTimestampAsString);
+                                        if ($fileModifiedTimestamp > $this->lastOffloadTimestamp) {
+                                            $offloadFile = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if($offloadFile) {
+                                if ($this->resourceSpace->isReplacementFilename($resourceId, $resourceMetadata['originalfilename'])) {
+                                    $offloadFile = false;
+                                    if ($this->verbose) {
+                                        echo 'INFO: File ' . $resourceMetadata['originalfilename'] . ' (resource ' . $resourceId . ') has not been offloaded, as it is a replacement of an original.' . PHP_EOL;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!$this->forceUpdateMetadata && ($offloadFile || !empty($resourceMetadata[$this->errorField]))
+                            && $this->restorePendingIfDelivered((int) $resourceId, $resourceMetadata, $resourceInfo)) {
+                            continue;
+                        }
                         $failed = false;
                         if (!in_array($extension, $this->supportedExtensions)) {
                             $failed = true;
@@ -538,42 +556,11 @@ class OffloadResourcesCommand extends Command
                             }
                         }
 
-                        $offloadFile = false;
-                        $fileModifiedTimestampAsString = '';
-                        if(!$this->forceUpdateMetadata) {
-                            // Always offload the file and metadata if offloadstatus is set to 'Offload', 'Offload but keep original', 'Offload failed' or 'Failed but keep original'
-                            if (array_key_exists($this->offloadStatusField['key'], $resourceMetadata)) {
-                                $fieldValue = $resourceMetadata[$this->offloadStatusField['key']];
-                                if ($fieldValue == $this->offloadStatusField['values']['offload'] || $fieldValue == $this->offloadStatusField['values']['offload_but_keep_original'] || $fieldValue == $this->offloadStatusField['values']['offload_failed'] || $fieldValue == $this->offloadStatusField['values']['offload_failed_but_keep_original']) {
-                                    $offloadFile = true;
-                                }
-                            }
-                            if (!$offloadFile) {
-                                // If the file was already offloaded in the past, check when the file was last modified to determine if we need to re-upload it
-                                if (array_key_exists('file_modified', $resourceInfo)) {
-                                    $fileModifiedTimestampAsString = $resourceInfo['file_modified'];
-                                    if (strlen($fileModifiedTimestampAsString) > 0) {
-                                        $fileModifiedTimestamp = strtotime($fileModifiedTimestampAsString);
-                                        if ($fileModifiedTimestamp > $this->lastOffloadTimestamp) {
-                                            $offloadFile = true;
-                                        }
-                                    }
-                                }
-                            }
-                            if($offloadFile) {
-                                if ($this->resourceSpace->isReplacementFilename($resourceId, $resourceMetadata['originalfilename'])) {
-                                    $offloadFile = false;
-                                    if ($this->verbose) {
-                                        echo 'INFO: File ' . $resourceMetadata['originalfilename'] . ' (resource ' . $resourceId . ') has not been offloaded, as it is a replacement of an original.' . PHP_EOL;
-                                    }
-                                }
-                            }
-                        }
-
                         if(!$failed) {
                             $resourceProcessingStartedAt = microtime(true);
                             $this->progressLog('Processing selected resource ' . $resourceId . '.');
-                            $this->processResource($resourceId, $resourceInfo, $resourceMetadata, $collection, $extension, $offloadFile, $fileModifiedTimestampAsString);
+                            $this->processResource($resourceId, $resourceInfo, $resourceMetadata, $collection, $extension,
+                                $offloadFile, $fileModifiedTimestampAsString, (int) $metadataReadStartedAt);
                             $this->progressLog('Finished selected resource ' . $resourceId . '.', $resourceProcessingStartedAt);
                         } else if($offloadFile) {
                             // Only set status to 'failed' if we actually wanted to offload the file, NOT when we're only updating metadata
@@ -699,7 +686,8 @@ class OffloadResourcesCommand extends Command
         return $timestamp === false || $timestamp > $selectionTimestamp;
     }
 
-    private function processResource($resourceId, $resourceInfo, $resourceMetadata, $collection, $extension, $offloadFile, $fileModifiedTimestampAsString): void
+    private function processResource($resourceId, $resourceInfo, $resourceMetadata, $collection, $extension, $offloadFile,
+        $fileModifiedTimestampAsString, ?int $metadataReadAt = null): void
     {
         // For debugging purposes
 //        var_dump($resourceMetadata);
@@ -716,6 +704,8 @@ class OffloadResourcesCommand extends Command
         $metadataModifiedDate = $resourceInfo['modified'] ?? '';
         $creationDate = $resourceInfo['creation_date'] ?? '';
         $offloadFileBeforeDuplicateCheck = $offloadFile;
+        $imageMd5 = null;
+        $matchingFiles = [];
         $metadataDecisionStartedAt = microtime(true);
         $this->progressLog('Resource ' . $resourceId . ': determining whether metadata must be updated.');
         $offloadMetadata = $this->shouldOffloadMetadata($resourceId, $resourceInfo, $resourceMetadata, $offloadFile);
@@ -769,20 +759,29 @@ class OffloadResourcesCommand extends Command
                     $this->failResourceOffload($resourceId, $resourceMetadata, 'Could not calculate MD5 checksum for downloaded file.');
                     $offloadMetadata = false;
                 } else {
-                    if(!$this->dryRun) {
-                        $this->resourceSpace->updateField($resourceId, 'md5checksum', $md5);
-                    }
-
-                    // Prevent files with duplicate MD5 checksums from being offloaded. This uses
-                    // a short-lived connection so MySQL is never left idle during a file upload.
                     $existingChecksumResourceId = $this->findResourceIdByChecksum($md5);
-                    if ($existingChecksumResourceId !== null) {
+                    $isTiff = in_array($extension, ['tif', 'tiff'], true);
+                    if ($isTiff && ($existingChecksumResourceId === null || $existingChecksumResourceId === (int) $resourceId)) {
+                        try {
+                            $imageMd5 = TiffImageChecksum::calculate($localFilename);
+                        } catch (\Throwable $e) {
+                            // An individual TIFF can have a layout the decoder cannot compare.
+                            echo 'WARNING at resource ' . $resourceId . ': using file MD5 only. ' . $e->getMessage() . PHP_EOL;
+                        }
+                        $matchingFiles = $this->findMatchingTiffUploads((int) $resourceId, $md5, $imageMd5, $existingChecksumResourceId !== null);
+                    }
+                    if ($matchingFiles !== []) {
+                        // Keep the MD5 of the actual delivery in ResourceSpace and the archive XML.
+                        $md5 = $matchingFiles[0];
+                        $offloadFile = false;
+                        echo 'Resource ' . $resourceId . ': this TIFF image was already delivered; skipping the file upload.' . PHP_EOL;
+                    } elseif ($existingChecksumResourceId !== null) {
                         $offloadFile = false;
                         // A checksum row only proves these bytes were uploaded at some point, not that
                         // that upload is still awaiting ingest, so this always stays a hard failure.
                         // Only the message differs, to tell the two situations apart.
                         if ($existingChecksumResourceId === (int) $resourceId) {
-                            $duplicateMessage = 'This exact file was already offloaded for this same resource. Remove its checksum from the database to force a new offload.';
+                            $duplicateMessage = 'This exact file was already offloaded for this same resource.';
                         } else {
                             $duplicateMessage = 'This exact file was already offloaded (see resource ' . $existingChecksumResourceId . ').';
                         }
@@ -826,7 +825,43 @@ class OffloadResourcesCommand extends Command
             $this->progressLog('Resource ' . $resourceId . ': MD5 download step completed.', $downloadStartedAt);
         }
 
-        if ($offloadFile !== $offloadFileBeforeDuplicateCheck) {
+        if ($matchingFiles !== []) {
+            // Prefer the delivery already associated with the resource when several old
+            // archive files contain the same image. Never register the unshipped candidate.
+            $storedMd5 = $this->normalizeMd5($resourceMetadata['md5checksum'] ?? null);
+            if (in_array($storedMd5, $matchingFiles, true)) {
+                $md5 = $storedMd5;
+            }
+            $values = $this->offloadStatusField['values'];
+            $alreadyFinal = in_array($resourceMetadata[$this->offloadStatusField['key']], [
+                $values['offloaded'], $values['offloaded_but_keep_original'],
+            ], true);
+            $offloadMetadata = $alreadyFinal && !empty($resourceMetadata[$this->resourceSpaceMetadataFields['meemoo_asset_url']]);
+            if (!$this->dryRun && (!$offloadMetadata || $md5 !== $storedMd5)) {
+                $timeField = $this->resourceSpaceMetadataFields['offload_timestamp_resource'];
+                $sentAt = $this->withFreshDatabaseConnection(static fn (Connection $db) => $db->fetchOne(
+                    'SELECT uploaded_at FROM file_checksums WHERE resource_id = ? AND file_checksum = ?', [$resourceId, $md5]
+                ), 'reading the original delivery time');
+                if ($sentAt === null && $md5 === $storedMd5) {
+                    $sentAt = strtotime($resourceMetadata[$timeField] ?? '');
+                }
+                $sentAt = is_numeric($sentAt) ? (int) $sentAt : null;
+                if (!$offloadMetadata) {
+                    $state = $sentAt === null ? FileChecksum::VERIFY_PENDING : FileChecksum::PENDING;
+                    $this->markDeliveryAwaiting($resourceId, $md5, $sentAt, $state);
+                    $this->setDeliveryPending($resourceId, $resourceMetadata, $sentAt, $md5);
+                } else {
+                    foreach ($this->resourceSpace->getDeliveryFields($resourceId, $resourceMetadata, $timeField, $sentAt, $md5) as $field => $value) {
+                        if (!$this->resourceSpace->updateFieldVerified($resourceId, $field, $value)) {
+                            $this->failResourceOffload($resourceId, $resourceMetadata, 'Could not record the previously delivered TIFF version.');
+                            $offloadMetadata = false;
+                            break;
+                        }
+                        $resourceMetadata[$field] = $value;
+                    }
+                }
+            }
+        } elseif ($offloadFile !== $offloadFileBeforeDuplicateCheck) {
             $offloadMetadata = $this->shouldOffloadMetadata($resourceId, $resourceInfo, $resourceMetadata, $offloadFile);
         }
 
@@ -850,7 +885,9 @@ class OffloadResourcesCommand extends Command
                     'Resource ' . $resourceId . ': starting '
                     . ($offloadFile ? 'file and metadata upload.' : 'metadata-only synchronization.')
                 );
-                $offloaded = $this->offloadResource($resourceId, $resourceMetadata, $md5, $domDoc, $xmlFile, $offloadFile, $localFilename, $uniqueFilename, $uniqueFilenameWithoutExtension, $collection);
+                $offloaded = $this->offloadResource($resourceId, $resourceMetadata, $md5, $domDoc, $xmlFile, $offloadFile,
+                    $localFilename, $uniqueFilename, $collection, $imageMd5, $matchingFiles, $metadataReadAt,
+                    ResourceSpace::fileModifiedTimestamp($resourceInfo));
                 $this->progressLog('Resource ' . $resourceId . ': upload/synchronization step completed.', $offloadStartedAt);
 
                 if ($this->verbose) {
@@ -899,14 +936,17 @@ class OffloadResourcesCommand extends Command
         }
 
         $metadataModifiedDate = $resourceInfo['modified'] ?? '';
+        // Edits made while Pending may predate the last global run.
+        $lastSync = strtotime($resourceMetadata[$this->resourceSpaceMetadataFields['offload_timestamp_metadata']] ?? '');
+        $since = $lastSync === false ? $this->lastOffloadTimestamp : min($lastSync, $this->lastOffloadTimestamp);
         if (!$offloadMetadata && strlen($metadataModifiedDate) > 0) {
             // Check if the resource was modified since the last offload
-            if (strtotime($metadataModifiedDate) > $this->lastOffloadTimestamp) {
+            if (strtotime($metadataModifiedDate) >= $since) {
                 // Check if any of the relevant ResourceSpace fields has changed since the last offload
                 $logReadFailed = false;
                 $offloadMetadata = $this->resourceSpace->didRelevantMetadataChange(
                     $resourceId,
-                    DateTimeUtil::formatTimestampSimple($this->lastOffloadTimestamp),
+                    DateTimeUtil::formatTimestampSimple($since),
                     $this->relevantResourceSpaceFields,
                     $logReadFailed
                 );
@@ -979,54 +1019,58 @@ class OffloadResourcesCommand extends Command
         return false;
     }
 
-    private function getManualReplacementSafetyError($resourceId, $originalFilename, string $storedAssetUrls, string $collection): ?string
+    private function getManualReplacementSafetyError(int $resourceId, string $originalFilename, string $storedAssetUrls, string $collection): ?string
     {
-        if (!is_string($originalFilename) || trim($originalFilename) === '') {
-            return 'Cannot safely replace the original because its filename is missing.';
-        }
-
-        $extension = strtolower(pathinfo($originalFilename, PATHINFO_EXTENSION));
-        if ($extension === '') {
+        if (pathinfo($originalFilename, PATHINFO_EXTENSION) === '') {
             return 'Cannot safely replace the original because its file extension is missing.';
         }
-
-        $validArchivedMd5Found = false;
-        foreach (array_reverse($this->splitStoredUrls($storedAssetUrls)) as $assetUrl) {
-            $identifierPosition = strrpos($assetUrl, '/');
-            if ($identifierPosition === false || $identifierPosition === strlen($assetUrl) - 1) {
+        $uploads = $this->withFreshDatabaseConnection(static fn (Connection $db) => $db->fetchAllKeyValue(
+            'SELECT LOWER(file_checksum), tiff_image_md5_v1 FROM file_checksums
+             WHERE resource_id = ? AND (file_state IS NULL OR file_state <> ?)', [$resourceId, FileChecksum::REPLACEMENT]
+        ), 'reading the uploads for manual replacement');
+        if ($uploads === []) {
+            return 'The connector has no recorded upload for this resource. The original was kept.';
+        }
+        $confirmed = [];
+        foreach (array_unique($this->splitStoredUrls($storedAssetUrls)) as $assetUrl) {
+            $record = $this->readLinkedRecord($assetUrl, $collection);
+            if ($record === null) {
                 continue;
             }
-
-            $identifier = rawurldecode(substr($assetUrl, $identifierPosition + 1));
-            $meemooUrl = $this->oaiPmhApi['url']
-                . '?verb=GetRecord&metadataPrefix=' . urlencode($this->oaiPmhApi['metadata_prefix'])
-                . '&identifier=' . urlencode($identifier);
-            $archivedMetadata = $this->getCurrentMeemooMetadata($meemooUrl, $collection);
-            $archivedMd5 = $this->normalizeMd5($archivedMetadata['data']['md5'] ?? null);
-            if ($archivedMd5 === null) {
+            $data = $record->GetRecord->record->metadata->children($this->oaiPmhApi['namespace'], true);
+            $archivedMd5 = XMLUtil::preservationMd5($data, $this->oaiPmhApi['archive_md5_xpath'] ?? XMLUtil::PRESERVATION_MD5_XPATH);
+            if ($archivedMd5 === null || !array_key_exists($archivedMd5, $uploads)) {
                 continue;
             }
-
-            $validArchivedMd5Found = true;
-            $uploadedResourceId = $this->withFreshDatabaseConnection(
-                static fn (Connection $connection) => $connection->fetchOne(
-                    'SELECT resource_id FROM file_checksums WHERE file_checksum = ? AND resource_id = ?',
-                    [$archivedMd5, (int) $resourceId]
-                ),
-                'checking the resource ID and MD5 of an archived upload'
-            );
-            if ($uploadedResourceId !== false && (int) $uploadedResourceId === (int) $resourceId) {
-                // The archive must contain a file uploaded for this resource. Users are
-                // responsible for not changing the original during the offload period.
-                return null;
+            $statuses = $data->xpath($this->oaiPmhApi['archive_status_xpath']) ?: [];
+            if (count($statuses) !== 1 || !in_array(trim((string) $statuses[0]), $this->oaiPmhApi['completed_status'], true)) {
+                continue;
+            }
+            $resourceIds = $data->xpath($this->oaiPmhApi['resource_data_xpath'] . '/' . $this->oaiPmhApi['resourcespace_id']) ?: [];
+            foreach ($resourceIds as $id) {
+                if (trim((string) $id) === (string) $resourceId) {
+                    $confirmed[$archivedMd5] = $uploads[$archivedMd5];
+                    break;
+                }
             }
         }
-
-        if (!$validArchivedMd5Found) {
-            return 'Cannot safely replace the original because no stored meemoo asset contains a valid MD5 checksum.';
+        if ($confirmed === []) {
+            return 'No completed meemoo record could be verified for an upload of this resource. The original was kept.';
         }
 
-        return 'No stored meemoo asset matches an MD5 uploaded for this ResourceSpace resource; the original was not replaced.';
+        // Compare the actual original even when its filename, timestamp or ResourceSpace MD5 still looks unchanged.
+        $before = $this->resourceSpace->getFileModified($resourceId);
+        $matches = $this->resourceSpace->originalMatchesUploadedFiles($resourceId, $originalFilename, $confirmed);
+        if ($matches === false) {
+            return 'The current ResourceSpace image differs from every confirmed meemoo version. The original was kept.';
+        }
+        if ($matches === null) {
+            return 'Could not verify the current ResourceSpace original against a confirmed meemoo upload. The original was kept.';
+        }
+        if ($before !== null && $this->resourceSpace->getFileModified($resourceId) !== $before) {
+            return 'The ResourceSpace file changed or its modification time became unavailable during verification. The original was kept.';
+        }
+        return null;
     }
 
     private function splitStoredUrls(string $storedUrls): array
@@ -1259,10 +1303,11 @@ class OffloadResourcesCommand extends Command
         return implode($this->descriptionFallbackSeparator, $fallbackValues);
     }
 
-    private function offloadResource($resourceId, $data, $md5, $domDoc, $xmlFile, $offloadFile, $localFilename, $uniqueFilename, $uniqueFilenameWithoutExtension, $collection): bool
+    private function offloadResource(int $resourceId, array $data, string $md5, DOMDocument $domDoc, string $xmlFile,
+        bool $offloadFile, ?string $localFilename, string $uniqueFilename, string $collection,
+        ?string $imageMd5 = null, array $matchingFiles = [], ?int $metadataReadAt = null, ?int $sourceFileModified = null): bool
     {
         $result = true;
-        $statusKey = $this->offloadStatusField['key'];
         // Upload the image file and delete locally, but only if the file has been modified since the last offload (or the file has not been offloaded yet)
         if ($offloadFile && $localFilename != null) {
             if (!$this->dryRun) {
@@ -1271,7 +1316,7 @@ class OffloadResourcesCommand extends Command
                     $localFilename,
                     $uniqueFilename,
                     $xmlFile,
-                    $uniqueFilenameWithoutExtension . '.xml'
+                    pathinfo($uniqueFilename, PATHINFO_FILENAME) . '.xml'
                 );
 
                 if (!$uploaded) {
@@ -1282,108 +1327,90 @@ class OffloadResourcesCommand extends Command
                     // Only remember the checksum after both the resource and its XML metadata were uploaded successfully.
                     // The insert is idempotent and waits for MySQL to return instead of aborting a
                     // successful external upload with "MySQL server has gone away".
-                    $this->storeUploadedChecksum($md5, (int) $resourceId);
-
-                    // Update offload status in ResourceSpace. The file is already at meemoo at this
-                    // point, so a failing status update must be visible instead of silently ignored.
-                    $pendingStatus = null;
-                    if ($data[$statusKey] == $this->offloadStatusField['values']['offload']
-                        || $data[$statusKey] == $this->offloadStatusField['values']['offloaded']
-                        || $data[$statusKey] == $this->offloadStatusField['values']['offload_failed']) {
-                        $pendingStatus = $this->offloadStatusField['values']['offload_pending'];
-                    } else if ($data[$statusKey] == $this->offloadStatusField['values']['offload_but_keep_original']
-                        || $data[$statusKey] == $this->offloadStatusField['values']['offload_failed_but_keep_original']
-                        || $data[$statusKey] == $this->offloadStatusField['values']['offloaded_but_keep_original']) {
-                        $pendingStatus = $this->offloadStatusField['values']['offload_pending_but_keep_original'];
-                    }
-
-                    if ($pendingStatus !== null && !$this->resourceSpace->updateFieldVerified($resourceId, $statusKey, $pendingStatus)) {
-                        $this->statusUpdateError = true;
-                        echo 'ERROR at resource ' . $resourceId . ': file was uploaded to meemoo but the offload status could not be updated in ResourceSpace.' . PHP_EOL;
-                        $this->resourceSpace->updateError($resourceId, $this->errorField, 'File was uploaded to meemoo but the offload status could not be updated.', $data, false, true);
-                    } else {
-                        $this->resourceSpace->updateError($resourceId, $this->errorField, '', $data);
-                    }
-                    // Update offload timestamp (resource) in ResourceSpace
-                    $this->resourceSpace->updateField($resourceId, $this->resourceSpaceMetadataFields['offload_timestamp_resource'], DateTimeUtil::formatTimestampWithTimezone());
+                    $sentAt = time();
+                    $this->storeUploadedChecksum($md5, (int) $resourceId, $imageMd5, $sentAt, $sourceFileModified);
+                    $this->setDeliveryPending($resourceId, $data, $sentAt, $md5);
                 }
             }
+        } elseif (empty($data[$this->resourceSpaceMetadataFields['meemoo_asset_url']])) {
+            echo 'Error: no meemoo asset URL for resource ' . $resourceId . PHP_EOL;
+            if (!$this->dryRun) {
+                $this->resourceSpace->updateError($resourceId, $this->errorField, 'Meemoo asset could not be found.', $data, false, true);
+            }
+            $result = false;
         } else {
-            if (array_key_exists($this->resourceSpaceMetadataFields['meemoo_asset_url'], $data)) {
-                $assetUrl = $data[$this->resourceSpaceMetadataFields['meemoo_asset_url']];
-                if (empty($assetUrl)) {
-                    echo 'Error: no meemoo asset URL for resource ' . $resourceId . PHP_EOL;
-                    $this->resourceSpace->updateError($resourceId, $this->errorField, 'Meemoo asset could not be found.', $data, false, true);
+            $assetUrl = $data[$this->resourceSpaceMetadataFields['meemoo_asset_url']];
+            // Compare old & new metadata
+            // On a retry the file modification may already predate the global cursor.
+            // An existing receipt still identifies the intended version among old links.
+            if ($matchingFiles === []) {
+                $matchingFiles = $this->metadataUploadChecksums($resourceId, $data);
+            }
+            $currentMeemooMetadata = $this->findLinkedAsset($assetUrl, $collection, $matchingFiles);
+            if($currentMeemooMetadata == null) {
+                echo 'Error: could not fetch existing meemoo metadata for resource ' . $resourceId . PHP_EOL;
+                if(!$this->dryRun) {
+                    $this->metadataUpdateError = true;
+                    $this->resourceSpace->updateError($resourceId, $this->errorField,
+                        $matchingFiles ? 'Cannot verify the linked asset for this uploaded file.' : 'Cannot fetch meemoo asset data.', $data, false, true);
+                }
+                $result = false;
+            } else {
+                // NOTE: the error field is deliberately not cleared here. It is only cleared once
+                // the metadata actually reached meemoo, so a failing update keeps the resource
+                // flagged and the existing retry logic picks it up on the next run.
+                $fragmentId = $currentMeemooMetadata['fragment_id'];
+                $oldMetadata = $currentMeemooMetadata['data'];
+
+                $oldMetadata = $this->filterRelevantFields($oldMetadata);
+                $newMetadata = XMLUtil::convertXmlToArray($domDoc, new DOMXPath($domDoc), null, true);
+                $newMetadata = $this->filterRelevantFields($newMetadata);
+                $newMetadata = $this->preserveExistingMetadataValues($oldMetadata, $newMetadata);
+
+                if ($this->blockUnknownNestedKeyRemovals($resourceId, $data, $oldMetadata, $newMetadata)) {
                     $result = false;
                 } else {
-                    $pos = strrpos($assetUrl, '/');
-                    $meemooUrl = $this->oaiPmhApi['url'] . '?verb=GetRecord&metadataPrefix=' . $this->oaiPmhApi['metadata_prefix'] . '&identifier=' . substr($assetUrl, $pos + 1);
-                    // Compare old & new metadata
-                    $currentMeemooMetadata = $this->getCurrentMeemooMetadata($meemooUrl, $collection);
-                    if($currentMeemooMetadata == null) {
-                        echo 'Error: could not fetch existing meemoo metadata for resource ' . $resourceId . PHP_EOL;
-                        if(!$this->dryRun) {
-                            $this->resourceSpace->updateError($resourceId, $this->errorField, 'Cannot fetch meemoo asset data.', $data, false, true);
-                        }
+                    // Create a query to use in the meemoo REST API
+                    $difference = $this->getDifference($oldMetadata, $newMetadata);
+                    if (empty($difference)) {
+                        echo 'No actual difference in metadata for resource ' . $resourceId . ', skipping.' . PHP_EOL;
+                        // Already in sync with meemoo, so any earlier error no longer applies
+                        $this->clearOffloadError($resourceId, $data);
                         $result = false;
                     } else {
-                        // NOTE: the error field is deliberately not cleared here. It is only cleared once
-                        // the metadata actually reached meemoo, so a failing update keeps the resource
-                        // flagged and the existing retry logic picks it up on the next run.
-                        $fragmentId = $currentMeemooMetadata['fragment_id'];
-                        $oldMetadata = $currentMeemooMetadata['data'];
+                        $this->logMetadataChanges($resourceId, $fragmentId, $collection, $oldMetadata, $difference);
+                        $descriptiveDifference = [];
+                        // If dc_title or dc_description have changed, then Title and Description also need to be updated as separate fields.
+                        if (array_key_exists($this->oaiPmhApi['title'], $difference)) {
+                            $descriptiveDifference['Title'] = $difference[$this->oaiPmhApi['title']];
+                        }
+                        if (array_key_exists($this->oaiPmhApi['description'], $difference)) {
+                            $descriptiveDifference['Description'] = $difference[$this->oaiPmhApi['description']];
+                        }
 
-                        $oldMetadata = $this->filterRelevantFields($oldMetadata);
-                        $newMetadata = XMLUtil::convertXmlToArray($domDoc, new DOMXPath($domDoc), null, true);
-                        $newMetadata = $this->filterRelevantFields($newMetadata);
-                        $newMetadata = $this->preserveExistingMetadataValues($oldMetadata, $newMetadata);
+                        // Use 'OVERWRITE' merge strategy for every single item
+                        $mergeStrategies = array();
+                        foreach ($difference as $key => $value) {
+                            $mergeStrategies[$key] = 'OVERWRITE';
+                        }
+                        foreach ($descriptiveDifference as $key => $value) {
+                            $mergeStrategies[$key] = 'OVERWRITE';
+                        }
 
-                        if ($this->blockUnknownNestedKeyRemovals($resourceId, $data, $oldMetadata, $newMetadata)) {
-                            $result = false;
+                        if(!empty($descriptiveDifference)) {
+                            $query = array('Metadata' => array('MergeStrategies' => $mergeStrategies, 'Descriptive' => $descriptiveDifference, 'Dynamic' => $difference));
                         } else {
-                            // Create a query to use in the meemoo REST API
-                            $difference = $this->getDifference($oldMetadata, $newMetadata);
-                            if (empty($difference)) {
-                                echo 'No actual difference in metadata for resource ' . $resourceId . ', skipping.' . PHP_EOL;
-                                // Already in sync with meemoo, so any earlier error no longer applies
+                            $query = array('Metadata' => array('MergeStrategies' => $mergeStrategies, 'Dynamic' => $difference));
+                        }
+
+                        if(!$this->dryRun) {
+                            $result = $this->restApi->updateMetadata($collection, $fragmentId, json_encode($query));
+                            if ($result) {
                                 $this->clearOffloadError($resourceId, $data);
-                                $result = false;
                             } else {
-                                $this->logMetadataChanges($resourceId, $fragmentId, $collection, $oldMetadata, $difference);
-                                $descriptiveDifference = [];
-                                // If dc_title or dc_description have changed, then Title and Description also need to be updated as separate fields.
-                                if (array_key_exists($this->oaiPmhApi['title'], $difference)) {
-                                    $descriptiveDifference['Title'] = $difference[$this->oaiPmhApi['title']];
-                                }
-                                if (array_key_exists($this->oaiPmhApi['description'], $difference)) {
-                                    $descriptiveDifference['Description'] = $difference[$this->oaiPmhApi['description']];
-                                }
-
-                                // Use 'OVERWRITE' merge strategy for every single item
-                                $mergeStrategies = array();
-                                foreach ($difference as $key => $value) {
-                                    $mergeStrategies[$key] = 'OVERWRITE';
-                                }
-                                foreach ($descriptiveDifference as $key => $value) {
-                                    $mergeStrategies[$key] = 'OVERWRITE';
-                                }
-
-                                if(!empty($descriptiveDifference)) {
-                                    $query = array('Metadata' => array('MergeStrategies' => $mergeStrategies, 'Descriptive' => $descriptiveDifference, 'Dynamic' => $difference));
-                                } else {
-                                    $query = array('Metadata' => array('MergeStrategies' => $mergeStrategies, 'Dynamic' => $difference));
-                                }
-
-                                if(!$this->dryRun) {
-                                    $result = $this->restApi->updateMetadata($collection, $fragmentId, json_encode($query));
-                                    if ($result) {
-                                        $this->clearOffloadError($resourceId, $data);
-                                    } else {
-                                        $this->metadataUpdateError = true;
-                                        echo 'ERROR at resource ' . $resourceId . ': the metadata update to meemoo failed.' . PHP_EOL;
-                                        $this->resourceSpace->updateError($resourceId, $this->errorField, 'Metadata update to meemoo failed.', $data, false, true);
-                                    }
-                                }
+                                $this->metadataUpdateError = true;
+                                echo 'ERROR at resource ' . $resourceId . ': the metadata update to meemoo failed.' . PHP_EOL;
+                                $this->resourceSpace->updateError($resourceId, $this->errorField, 'Metadata update to meemoo failed.', $data, false, true);
                             }
                         }
                     }
@@ -1395,8 +1422,9 @@ class OffloadResourcesCommand extends Command
             unlink($xmlFile);
 
             if($result) {
-                // Update offload timestamp (metadata) in ResourceSpace
-                $this->resourceSpace->updateField($resourceId, $this->resourceSpaceMetadataFields['offload_timestamp_metadata'], DateTimeUtil::formatTimestampWithTimezone());
+                // Edits made while the snapshot was being transferred belong to the next sync.
+                $this->resourceSpace->updateField($resourceId, $this->resourceSpaceMetadataFields['offload_timestamp_metadata'],
+                    DateTimeUtil::formatTimestampWithTimezone($metadataReadAt));
             }
         }
         return $result;
@@ -1411,27 +1439,155 @@ class OffloadResourcesCommand extends Command
         return $this->ftpUtil->uploadFile($collection, $xmlFile, $remoteXmlFilename);
     }
 
-    private function findResourceIdByChecksum(string $md5): ?int
+    private function findResourceIdByChecksum(string $md5, bool $uploadsOnly = false): ?int
     {
+        $sql = 'SELECT resource_id FROM file_checksums WHERE file_checksum = ?';
+        $parameters = [$md5];
+        if ($uploadsOnly) {
+            $sql .= ' AND (file_state IS NULL OR file_state <> ?)';
+            $parameters[] = FileChecksum::REPLACEMENT;
+        }
         $resourceId = $this->withFreshDatabaseConnection(
-            static fn (Connection $connection) => $connection->fetchOne(
-                'SELECT resource_id FROM file_checksums WHERE file_checksum = ?',
-                [$md5]
-            ),
+            static fn (Connection $connection) => $connection->fetchOne($sql, $parameters),
             'checking an uploaded file checksum'
         );
 
         return $resourceId === false ? null : (int) $resourceId;
     }
 
-    private function storeUploadedChecksum(string $md5, int $resourceId): void
+    private function metadataUploadChecksums(int $resourceId, array $data): array
+    {
+        if ($this->resourceSpace->isReplacementFilename($resourceId, $data['originalfilename'] ?? null)) {
+            $sentAt = strtotime($data[$this->resourceSpaceMetadataFields['offload_timestamp_resource']] ?? '');
+            $md5 = $this->withFreshDatabaseConnection(static fn (Connection $db) => $db->fetchOne(
+                'SELECT file_checksum FROM file_checksums WHERE resource_id = ? AND file_state = ?
+                 ORDER BY CASE WHEN uploaded_at = ? THEN 0 ELSE 1 END, uploaded_at DESC LIMIT 1',
+                [$resourceId, FileChecksum::ARCHIVED, $sentAt === false ? null : $sentAt]
+            ), 'identifying the archived original behind a replacement image');
+            return $md5 === false ? [] : [$md5];
+        }
+        $md5 = $this->normalizeMd5($data['md5checksum'] ?? null);
+        return $md5 !== null && $this->findResourceIdByChecksum($md5, true) === $resourceId ? [$md5] : [];
+    }
+
+    /** Return only whole-file MD5s from real previous uploads of this resource. */
+    private function findMatchingTiffUploads(int $resourceId, string $md5, ?string $imageMd5, bool $exactMatch): array
+    {
+        return $this->withFreshDatabaseConnection(function (Connection $db) use ($resourceId, $md5, $imageMd5, $exactMatch): array {
+            if ($exactMatch && $imageMd5 !== null && !$this->dryRun) {
+                $db->executeStatement(
+                    'UPDATE file_checksums SET tiff_image_md5_v1 = ? WHERE resource_id = ? AND file_checksum = ?
+                     AND tiff_image_md5_v1 IS NULL AND (file_state IS NULL OR file_state <> ?)',
+                    [$imageMd5, $resourceId, $md5, FileChecksum::REPLACEMENT]
+                );
+            }
+            if ($imageMd5 === null && !$exactMatch) {
+                return [];
+            }
+            return $db->fetchFirstColumn(
+                'SELECT file_checksum FROM file_checksums WHERE resource_id = ? AND (tiff_image_md5_v1 = ? OR file_checksum = ?)
+                 AND (file_state IS NULL OR file_state <> ?)
+                 ORDER BY CASE WHEN file_checksum = ? THEN 0 ELSE 1 END, file_checksum',
+                [$resourceId, $imageMd5, $md5, FileChecksum::REPLACEMENT, $md5]
+            );
+        }, 'comparing TIFF image checksums');
+    }
+
+    private function restorePendingIfDelivered(int $resourceId, array $data, array $resourceInfo = []): bool
+    {
+        $receipt = $this->withFreshDatabaseConnection(static fn (Connection $db) => $db->fetchAssociative(
+            'SELECT * FROM file_checksums WHERE resource_id = ? AND file_state IN (?, ?) ORDER BY uploaded_at DESC LIMIT 1',
+            [$resourceId, FileChecksum::PENDING, FileChecksum::VERIFY_PENDING]
+        ), 'checking for an outstanding delivery');
+
+        $status = $data[$this->offloadStatusField['key']];
+        $values = $this->offloadStatusField['values'];
+        $failed = in_array($status, [$values['offload_failed'], $values['offload_failed_but_keep_original']], true);
+        $error = $data[$this->errorField] ?? '';
+        if ($receipt === false) {
+            if (!$failed || !$this->resourceSpace->isUnresolvedDeliveryError($resourceId, $error)) {
+                return false;
+            }
+            $md5 = $this->normalizeMd5($data['md5checksum'] ?? null);
+            $sentAt = strtotime($data[$this->resourceSpaceMetadataFields['offload_timestamp_resource']] ?? '');
+            $receipt = $this->withFreshDatabaseConnection(static fn (Connection $db) => $db->fetchAssociative(
+                'SELECT * FROM file_checksums WHERE resource_id = ? AND file_checksum = ? AND (file_state IS NULL OR file_state = ?)',
+                [$resourceId, $md5, FileChecksum::ARCHIVED]
+            ), 'identifying the delivery that timed out');
+            if ($receipt === false || ($receipt['uploaded_at'] === null && $sentAt === false)) {
+                if (!$this->dryRun && !$this->resourceSpace->warnUnverifiedOriginal($resourceId, $this->errorField, $error)) {
+                    $this->statusUpdateError = true;
+                }
+                return true;
+            }
+            $receipt['uploaded_at'] ??= $sentAt;
+        }
+
+        if (!$this->dryRun) {
+            $matches = true;
+            if (!$this->resourceSpace->isReplacementFilename($resourceId, $data['originalfilename'] ?? null)) {
+                $matches = $this->resourceSpace->originalMatchesUpload($resourceId, $data['originalfilename'] ?? '', $receipt,
+                    $failed ? null : ResourceSpace::fileModifiedTimestamp($resourceInfo));
+            }
+            $sentAt = $receipt['uploaded_at'] === null ? null : (int) $receipt['uploaded_at'];
+            if ($failed || $matches !== true) {
+                // Keep the original receipt open. Compare again when meemoo confirms it,
+                // even after restoring Pending has cleared the historical timeout message.
+                $this->markDeliveryAwaiting($resourceId, $receipt['file_checksum'], $sentAt, FileChecksum::VERIFY_PENDING);
+            }
+            $this->setDeliveryPending($resourceId, $data, $sentAt, $receipt['file_checksum'], $matches === null);
+        }
+        echo 'Resource ' . $resourceId . ' was already delivered; awaiting archive confirmation.' . PHP_EOL;
+        return true;
+    }
+
+    private function markDeliveryAwaiting(int $resourceId, string $md5, ?int $sentAt, string $state = FileChecksum::PENDING): void
+    {
+        $this->withFreshDatabaseConnection(static fn (Connection $db) => $db->executeStatement(
+            'UPDATE file_checksums SET file_state = ?, uploaded_at = COALESCE(uploaded_at, ?) WHERE resource_id = ? AND file_checksum = ?
+             AND (file_state IS NULL OR file_state IN (?, ?, ?))',
+            [$state, $sentAt, $resourceId, $md5, FileChecksum::ARCHIVED, FileChecksum::NEW_ORIGINAL, FileChecksum::PENDING]
+        ), 'recovering a previous delivery');
+    }
+
+    private function setDeliveryPending(int $resourceId, array $data, ?int $sentAt = null, ?string $md5 = null, bool $unverified = false): void
+    {
+        $statusKey = $this->offloadStatusField['key'];
+        $values = $this->offloadStatusField['values'];
+        $keepOriginal = in_array($data[$statusKey], [
+            $values['offload_but_keep_original'], $values['offloaded_but_keep_original'],
+            $values['offload_failed_but_keep_original'], $values['offload_pending_but_keep_original'],
+        ], true);
+        $pending = $values[$keepOriginal ? 'offload_pending_but_keep_original' : 'offload_pending'];
+        $fields = $this->resourceSpace->getDeliveryFields($resourceId, $data,
+            $this->resourceSpaceMetadataFields['offload_timestamp_resource'], $sentAt, $md5);
+        $fields[$statusKey] = $pending;
+        foreach ($fields as $field => $value) {
+            if (($data[$field] ?? null) !== $value && !$this->resourceSpace->updateFieldVerified($resourceId, $field, $value)) {
+                $this->statusUpdateError = true;
+                $message = 'File was delivered to meemoo but ResourceSpace field ' . $field . ' could not be written.';
+                echo 'ERROR at resource ' . $resourceId . ': ' . $message . PHP_EOL;
+                $this->resourceSpace->updateError($resourceId, $this->errorField, $message, $data, false, true);
+                return;
+            }
+        }
+        if ($unverified) {
+            if (!$this->resourceSpace->warnUnverifiedOriginal($resourceId, $this->errorField, $data[$this->errorField] ?? '')) {
+                $this->statusUpdateError = true;
+            }
+        } else {
+            $this->clearOffloadError($resourceId, $data);
+        }
+    }
+
+    private function storeUploadedChecksum(string $md5, int $resourceId, ?string $imageMd5 = null, ?int $sentAt = null, ?int $sourceFileModified = null): void
     {
         $md5 = $this->normalizeMd5($md5);
         if ($md5 === null || $resourceId < 1) {
             throw new \RuntimeException('Cannot register an upload without a valid MD5 and resource ID.');
         }
         $this->withFreshDatabaseConnection(
-            static function (Connection $connection) use ($md5, $resourceId): void {
+            static function (Connection $connection) use ($md5, $resourceId, $imageMd5, $sentAt, $sourceFileModified): void {
                 // Check first so a retry is safe when MySQL committed the previous INSERT but the
                 // connection disappeared before the connector received the result.
                 $stored = $connection->fetchAssociative(
@@ -1451,6 +1607,10 @@ class OffloadResourcesCommand extends Command
                 $connection->insert('file_checksums', [
                     'file_checksum' => $md5,
                     'resource_id' => $resourceId,
+                    'tiff_image_md5_v1' => $imageMd5,
+                    'uploaded_at' => $sentAt,
+                    'source_file_modified' => $sourceFileModified,
+                    'file_state' => $sentAt === null ? null : FileChecksum::PENDING,
                 ]);
             },
             'registering an uploaded file checksum'
@@ -1487,48 +1647,70 @@ class OffloadResourcesCommand extends Command
         }
     }
 
-    private function getCurrentMeemooMetadata($assetUrl, $collection): ?array
+    private function findLinkedAsset(string $urls, string $collection, array $matchingFiles): ?array
     {
-        $oldData = null;
+        foreach (array_reverse($this->splitStoredUrls($urls)) as $url) {
+            $metadata = $this->readLinkedAsset($url, $collection);
+            if ($matchingFiles === [] || in_array($metadata['archive_md5'] ?? null, $matchingFiles, true)) {
+                return $metadata;
+            }
+        }
+        return null;
+    }
+
+    private function readLinkedRecord(string $url, string $collection): ?\SimpleXMLElement
+    {
+        $pos = strrpos($url, '/');
+        if ($pos === false || $pos === strlen($url) - 1) {
+            return null;
+        }
+        $identifier = rawurldecode(substr($url, $pos + 1));
         try {
             if (!isset($this->oaiPmhEndpoints[$collection])) {
                 $this->oaiPmhEndpoints[$collection] = OaiPmhApiUtil::connect($this->restApi, $this->oaiPmhApi, $collection, $this->overrideCertificateAuthorityFile, $this->sslCertificateAuthorityFile);
             }
             if (isset($this->oaiPmhEndpoints[$collection])) {
-                $urlComponents = parse_url($assetUrl);
-                parse_str($urlComponents['query'], $params);
+                $record = $this->oaiPmhEndpoints[$collection]->getRecord($identifier, $this->oaiPmhApi['metadata_prefix']);
+                return isset($record->GetRecord->record->metadata) ? $record : null;
+            }
+        } catch (Exception $e) {
+            echo 'Error fetching ' . $collection . ' OAI-PMH record ' . $identifier . ': ' . $e->getMessage() . PHP_EOL;
+        }
+        return null;
+    }
 
-                $record = $this->oaiPmhEndpoints[$collection]->getRecord($params['identifier'], $this->oaiPmhApi['metadata_prefix']);
-                $data = $record->GetRecord->record->metadata->children($this->oaiPmhApi['namespace'], true);
-
-                //Add missing namespaces
-                foreach ($record->getNamespaces() as $name => $value) {
-                    if (!empty($name)) {
-                        $data->addAttribute('xmlsn:xmlns:' . $name, $value);
-                    }
-                }
-                $domDoc = new DOMDocument;
-                $xmlData = $data->asXML();
-                $domDoc->loadXML($xmlData);
-                $xpath = new DOMXPath($domDoc);
-                $results = $xpath->query($this->oaiPmhApi['fragment_id_xpath']);
-                $fragmentId = '';
-                //We really only expect 1 result
-                foreach ($results as $result) {
-                    $fragmentId = $result->nodeValue;
-                }
-                if (!empty($fragmentId)) {
-                    $oldData = [
-                        'fragment_id' => $fragmentId,
-                        'data' => XMLUtil::convertXmlToArray($domDoc, $xpath, $this->oaiPmhApi['resource_data_xpath'])
-                    ];
+    private function readLinkedAsset(string $url, string $collection): ?array
+    {
+        $record = $this->readLinkedRecord($url, $collection);
+        if ($record === null) {
+            return null;
+        }
+        try {
+            $data = $record->GetRecord->record->metadata->children($this->oaiPmhApi['namespace'], true);
+            $archiveMd5 = XMLUtil::preservationMd5($data, $this->oaiPmhApi['archive_md5_xpath'] ?? XMLUtil::PRESERVATION_MD5_XPATH);
+            foreach ($record->getNamespaces() as $name => $value) {
+                if (!empty($name)) {
+                    $data->addAttribute('xmlsn:xmlns:' . $name, $value);
                 }
             }
-        } catch(Exception $e) {
-            echo 'Error fetching ' . $collection . ' OAI-PMH record at ' . $assetUrl . ': ' . $e . PHP_EOL;
-            echo $e . PHP_EOL;
+            $domDoc = new DOMDocument;
+            $domDoc->loadXML($data->asXML());
+            $xpath = new DOMXPath($domDoc);
+            $fragmentId = '';
+            foreach ($xpath->query($this->oaiPmhApi['fragment_id_xpath']) as $result) {
+                $fragmentId = $result->nodeValue;
+            }
+            if (!empty($fragmentId)) {
+                return [
+                    'fragment_id' => $fragmentId,
+                    'archive_md5' => $archiveMd5,
+                    'data' => XMLUtil::convertXmlToArray($domDoc, $xpath, $this->oaiPmhApi['resource_data_xpath'])
+                ];
+            }
+        } catch (Exception $e) {
+            echo 'Error reading ' . $collection . ' OAI-PMH record ' . basename($url) . ': ' . $e->getMessage() . PHP_EOL;
         }
-        return $oldData;
+        return null;
     }
 
     private function filterRelevantFields($metadata): array

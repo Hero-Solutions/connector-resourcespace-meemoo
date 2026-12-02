@@ -4,6 +4,21 @@ namespace App\Util;
 
 class XMLUtil
 {
+    public const PRESERVATION_MD5_XPATH = 'mets:fileSec/mets:fileGrp/mets:file[@USE="PRESERVATION" and @CHECKSUMTYPE="MD5"]/@CHECKSUM';
+
+    public static function preservationMd5(\SimpleXMLElement $record, string $xpath): ?string
+    {
+        $checksums = [];
+        foreach ($record->xpath($xpath) ?: [] as $match) {
+            $checksum = strtolower(trim((string) $match));
+            if (preg_match('/^[0-9a-f]{32}$/', $checksum) !== 1) {
+                return null;
+            }
+            $checksums[$checksum] = true;
+        }
+        return count($checksums) === 1 ? (string) array_key_first($checksums) : null;
+    }
+
     public static function convertXmlToArray($domDoc, $xpath, $xpathQuery, $isRootNode = false): array|string
     {
         $jsonData = null;
