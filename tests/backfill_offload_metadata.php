@@ -8,6 +8,7 @@ use App\Backfill\OffloadHistory;
 use App\Command\BackfillOffloadMetadataCommand;
 use App\ResourceSpace\ResourceSpace;
 use App\Util\TiffImageChecksum;
+use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Tester\CommandTester;
 use Symfony\Component\DependencyInjection\ParameterBag\ParameterBag;
 
@@ -121,6 +122,7 @@ try {
         edit(7, '2024-06-02 09:00:02', 1, 'Offloaded'), edit(10, '2024-06-04 10:00:01', 1, 'Pending'),
         edit(8, '2024-06-03 14:25:00', 5, ''), // The metadata-only timestamp must be ignored.
     ];
+    $rs->logs[3] = [edit(12, '2024-05-01 12:00:01', 4, '2023-07-01T16:00:00Z', 'other')];
     $rs->failLog[6] = true;
     $header = "file_checksum\tresource_id\ttiff_image_md5_v1\tuploaded_at\tfile_state\tsource_file_modified\n";
     $sourceRows = [
@@ -129,24 +131,42 @@ try {
         [$a, 2, 'NULL', 'NULL', 'NULL', 'NULL'], [$other, 4, 'NULL', 'NULL', 'archived', 'NULL'],
         [md5('stale preview status'), 5, 'NULL', 'NULL', 'NULL', 'NULL'], [$retry, 6, 'NULL', 'NULL', 'pending', 'NULL'],
         [$untouched, 7, $image, '1600000000', 'archived', 'NULL'],
+        [md5('preview only'), 8, 'NULL', 'NULL', 'replacement', 'NULL'],
     ];
     $contents = $header;
     foreach ($sourceRows as $row) {
         $contents .= implode("\t", $row) . "\n";
     }
     file_put_contents($input, $contents);
-    $run = static function (array $opts = []) use ($input, $out, $rs, $params): int {
-        $test = new CommandTester(new BackfillOffloadMetadataCommand($rs, $params));
-        return $test->execute($opts + ['input' => $input, 'directory' => $out]);
+    $test = new CommandTester(new BackfillOffloadMetadataCommand($rs, $params));
+    $run = static function (array $opts = [], bool $verbose = false) use ($input, $out, $test): int {
+        $verbosity = $verbose ? OutputInterface::VERBOSITY_VERBOSE : OutputInterface::VERBOSITY_NORMAL;
+        return $test->execute($opts + ['input' => $input, 'directory' => $out], ['verbosity' => $verbosity]);
     };
     check($run(['--limit' => '1']) === 0 && $rs->reads === [1, 1], 'A limited run must stop after the requested batch.');
+    $summary = $test->getDisplay();
+    check(str_contains($summary, '1/6 resources complete overall') && preg_match('/Image checksums added to TSV +1/', $summary)
+        && !str_contains($summary, 'kept.TIF'), 'Normal output summarizes progress across batches without per-file details.');
     check(count(readTable($out . '/file_checksums.tsv')) === count($sourceRows), 'Even a limited output must retain all receipts.');
     file_put_contents($out . '/resourcespace.jsonl', '{"resource_id":2', FILE_APPEND);
     file_put_contents($out . '/original.tif.part', 'interrupted download');
-    check($run() === 1, 'A temporary history error should produce a failed exit code.');
+    check($run(verbose: true) === 1, 'A temporary history error should produce a failed exit code.');
+    $details = $test->getDisplay();
+    check(str_contains($details, '[2/6] Resource 2') && str_contains($details, '5/6 resources complete overall'),
+        'Resume counts distinct eligible resources and leaves failures outstanding.');
+    check(str_contains($details, "Offload time 2024-06-02T07:00:00Z (added to TSV for file MD5 $b)")
+        && str_contains($details, 'Possible offload time 2023-07-01T16:00:00Z (JSONL only)')
+        && str_contains($details, 'Possible offload time 2024-05-01 (JSONL only)')
+        && !str_contains($details, '2025-11-03'), 'Show actual and possible file offload times without using metadata sync times.');
+    check(str_contains($details, 'File edited.tif') && str_contains($details, 'Downloading original TIFF')
+        && str_contains($details, "Image checksum $image (JSONL only, file MD5 $edited")
+        && preg_match('/Image checksums saved in JSONL +1/', $details) && preg_match('/Image checksums added to TSV +0/', $details),
+        'Report calculated checksums even when the TSV cannot use them.');
     check($rs->reads === [1, 1, 2, 2, 3, 4, 5, 6], 'Only recheck metadata for positive upload-time matches.');
     $rs->failLog[6] = false;
-    check($run() === 0 && end($rs->reads) === 6 && count($rs->reads) === 9, 'Resume must retry the outstanding resource.');
+    check($run(verbose: true) === 0 && end($rs->reads) === 6 && count($rs->reads) === 9, 'Resume must retry the outstanding resource.');
+    check(str_contains($test->getDisplay(), '[6/6] Resource 6') && str_contains($test->getDisplay(), '6/6 resources complete overall'),
+        'The retried resource counts once when complete.');
     check($run() === 0 && count($rs->reads) === 9, 'A completed run must not repeat any ResourceSpace requests.');
     $result = readTable($out . '/file_checksums.tsv');
     check(array_keys($result) === array_column($sourceRows, 0) && file_get_contents($input) === $contents, 'Preserve input rows, keys and order.');

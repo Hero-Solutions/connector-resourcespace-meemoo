@@ -93,10 +93,14 @@ Metadata-only updates fail closed when an existing nested meemoo key would disap
 Put the six-column `file_checksums_aangevuld.tsv` on the connector server. From the project directory, run:
 
 ```bash
-php bin/console app:backfill-offload-metadata ~/file_checksums_aangevuld.tsv ~/meemoo-backfill --limit=25
+php bin/console app:backfill-offload-metadata ~/file_checksums_aangevuld.tsv ~/meemoo-backfill --limit=25 -v
 ```
 
-This checks up to 25 resources. Repeat with the same input and directory to resume, or omit `--limit=25` to process everything remaining. Use `--resource-id=74407` to inspect one resource. The command reads ResourceSpace and writes two local files:
+This checks up to 25 resources. Repeat with the same input and directory to resume, or omit `--limit=25` to process everything remaining. Use `--resource-id=74407` to inspect one resource.
+
+Use `-v` or `--verbose` to see the resource ID and filename before each download, followed by the image checksum and any possible offload times. The log shows which values are already in the TSV, which will be added and which are saved only in the JSONL. Progress such as `[26/52589]` counts eligible resources across runs. The summary counts new findings for the current run. Omit `-v` for periodic summaries and errors.
+
+The command saves the results in two local files.
 
 * `file_checksums.tsv` contains all input rows in their original order, including after a limited run. Only missing upload times and TIFF image checksums can be filled.
 * `resourcespace.jsonl` contains the selected ResourceSpace fields, relevant edits, measured checksums and progress. Keep it alongside the output TSV to resume. Failed API reads and downloads are retried on a later run. A missing resource or unsupported TIFF is recorded in this file.

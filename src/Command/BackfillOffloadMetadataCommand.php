@@ -20,6 +20,8 @@ use Symfony\Component\DependencyInjection\ParameterBag\ParameterBagInterface;
 #[AsCommand(name: 'app:backfill-offload-metadata', description: 'Enrich a historical checksum TSV from ResourceSpace. Results are local files only.')]
 final class BackfillOffloadMetadataCommand extends Command
 {
+    private const DETAIL = OutputInterface::VERBOSITY_VERBOSE | OutputInterface::OUTPUT_RAW;
+
     public function __construct(private ResourceSpace $rs, private ParameterBagInterface $params)
     {
         parent::__construct();
@@ -45,9 +47,12 @@ final class BackfillOffloadMetadataCommand extends Command
         $directory = $input->getArgument('directory');
         $limit = $input->getOption('limit') ?? PHP_INT_MAX;
         $only = $input->getOption('resource-id');
-        $attempted = $times = $images = $unmatched = $errors = $consecutiveErrors = 0;
+        $attempted = $unmatched = $errors = $consecutiveErrors = 0;
+        $calculated = $tsvTimes = $tsvImages = 0;
         try {
             $work = new ChecksumTsv($input->getArgument('input'), $directory);
+            $total = $work->totalCount();
+            $previouslyDone = $work->completedCount();
             try {
                 foreach ($work->remaining($only !== null ? (int) $only : null) as $id => $rows) {
                     if ($attempted >= $limit) {
@@ -60,14 +65,22 @@ final class BackfillOffloadMetadataCommand extends Command
                         continue;
                     }
                     ++$attempted;
-                    $entry = $this->inspect($id, $rows, $needsTime, $needsImage, $directory);
+                    $position = $previouslyDone + $attempted;
+                    $output->writeln(gmdate('Y-m-d H:i:s') . " UTC [$position/$total] Resource $id", self::DETAIL);
+                    $entry = $this->inspect($id, $rows, $needsTime, $needsImage, $directory, $output);
                     $work->record($entry);
-                    foreach ($entry['changes'] ?? [] as $patch) {
-                        $times += isset($patch['time']) ? 1 : 0;
-                        $images += isset($patch['image']) ? 1 : 0;
+                    $tsvTimes += count(array_column($entry['changes'], 'time'));
+                    $tsvImages += count(array_column($entry['changes'], 'image'));
+                    if (isset($entry['image']['tiff_image_md5_v1'])) {
+                        ++$calculated;
                     }
-                    if (isset($entry['image']['md5']) && !isset($eligible[$entry['image']['md5']])) {
+                    $fileMd5 = $entry['image']['md5'] ?? null;
+                    $unmatchedFile = $fileMd5 !== null && !isset($eligible[$fileMd5]);
+                    if ($unmatchedFile) {
                         ++$unmatched;
+                    }
+                    if ($output->isVerbose()) {
+                        $this->reportFindings($output, $entry, $eligible, $unmatchedFile);
                     }
                     if (isset($entry['retry'])) {
                         ++$errors;
@@ -77,7 +90,9 @@ final class BackfillOffloadMetadataCommand extends Command
                         $consecutiveErrors = 0;
                     }
                     if ($attempted === 1 || $attempted % 25 === 0) {
-                        $output->writeln("Checked $attempted resources, last ID $id. Added $times upload times and $images image checksums.");
+                        $output->writeln("{$work->completedCount()}/$total complete, last ID $id. "
+                            . "This run | Image checksums saved in JSONL $calculated "
+                            . "| New TSV image checksums $tsvImages | New TSV offload times $tsvTimes");
                     }
                     if ($consecutiveErrors === 3) {
                         $output->writeln('Stopped after three consecutive read failures.');
@@ -91,13 +106,28 @@ final class BackfillOffloadMetadataCommand extends Command
             $output->writeln('<error>' . $e->getMessage() . '</error>');
             return Command::FAILURE;
         }
-        $output->writeln("This run: $attempted resources, $times upload times, $images image checksums added, $unmatched unmatched files, $errors read failures.");
-        $output->writeln("Updated TSV: $directory/file_checksums.tsv");
+        $output->writeln([
+            "{$work->completedCount()}/$total resources complete overall.",
+            'This run',
+            "  Resources checked                $attempted",
+            "  Image checksums saved in JSONL    $calculated",
+            "  Image checksums added to TSV      $tsvImages",
+            "  Offload times added to TSV        $tsvTimes",
+            "  Files with an unmatched MD5       $unmatched",
+            "  Read failures                     $errors",
+            "Results in $directory/resourcespace.jsonl and $directory/file_checksums.tsv",
+        ], OutputInterface::OUTPUT_RAW);
         return $errors ? Command::FAILURE : Command::SUCCESS;
     }
 
-    private function inspect(int $id, array $rows, bool $needsTime, bool $needsImage, string $directory): array
-    {
+    private function inspect(
+        int $id,
+        array $rows,
+        bool $needsTime,
+        bool $needsImage,
+        string $directory,
+        OutputInterface $output
+    ): array {
         $entry = ['resource_id' => $id, 'changes' => []];
         $raw = @$this->rs->getRawResourceFieldData($id, $failed);
         if ($failed) {
@@ -112,10 +142,12 @@ final class BackfillOffloadMetadataCommand extends Command
             'md5' => 'md5checksum', 'status' => $statusField['key'], 'filename' => 'originalfilename'];
         $current = $entry['current'] = $this->currentFields($raw, $names);
         $filename = (string) $current['filename'];
+        $output->writeln("  File $filename ({$current['status']})", self::DETAIL);
         $replacement = $this->rs->isReplacementFilename($id, $filename);
         $storedMd5 = OffloadHistory::md5($current['md5']);
         $keepOriginal = $current['status'] === $values['offloaded_but_keep_original'] && !$replacement;
         if ($needsTime) {
+            $output->writeln('  Reading offload history...', self::DETAIL);
             $log = @$this->rs->getResourceLog($id, $failed);
             if ($failed || $log === null) {
                 $entry['retry'] = 'Could not read the ResourceSpace history.';
@@ -147,19 +179,26 @@ final class BackfillOffloadMetadataCommand extends Command
             }
         }
         $extension = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
-        if (!$needsImage || !$keepOriginal || !in_array($extension, ['tif', 'tiff'], true)) {
+        if (!$needsImage) {
+            $output->writeln('  Image checksum already in TSV.', self::DETAIL);
+            return $entry;
+        }
+        if (!$keepOriginal || !in_array($extension, ['tif', 'tiff'], true)) {
+            $output->writeln('  Skipping image checksum. Only retained TIFF originals qualify.', self::DETAIL);
             return $entry;
         }
 
         TiffImageChecksum::checkRequirements();
         $path = $directory . '/original.tif.part';
         try {
+            $output->writeln('  Downloading original TIFF...', self::DETAIL);
             $url = @$this->rs->getResourceUrl($id, $extension);
             if (!is_string($url) || $url === '' || !@$this->rs->downloadFileVerified($url, $path) || !($md5 = md5_file($path))) {
                 $entry['retry'] = 'Could not read the complete original TIFF.';
                 return $entry;
             }
             $entry['image'] = ['md5' => $md5];
+            $output->writeln('  Calculating image checksum...', self::DETAIL);
             try {
                 $image = TiffImageChecksum::calculate($path);
             } catch (\ImagickException | \UnexpectedValueException $e) {
@@ -178,6 +217,60 @@ final class BackfillOffloadMetadataCommand extends Command
             }
         }
         return $entry;
+    }
+
+    private function reportFindings(OutputInterface $output, array $entry, array $eligible, bool $unmatchedFile): void
+    {
+        if (isset($entry['note'])) {
+            $output->writeln('  ' . $entry['note'], self::DETAIL);
+            return;
+        }
+
+        $candidates = [$entry['current']['time'] ?? null];
+        foreach ($entry['history'] ?? [] as $edit) {
+            if ($edit['field'] === 'time') {
+                $candidates[] = $edit['before'];
+                $candidates[] = $edit['after'];
+            }
+        }
+        $candidates = array_unique(array_filter($candidates));
+        if (!$candidates && isset($entry['history'])) {
+            $output->writeln('  No offload time found in ResourceSpace.', self::DETAIL);
+        }
+        $knownTimes = array_column($eligible, 'time');
+        $addedTimes = array_column($entry['changes'], 'time');
+        foreach ($candidates as $value) {
+            $time = OffloadHistory::uploadTime($value);
+            if (in_array($time, $addedTimes, true)) {
+                continue;
+            }
+            if ($time !== null && in_array((string) $time, $knownTimes, true)) {
+                $output->writeln("  Offload time $value (already in TSV)", self::DETAIL);
+            } else {
+                $output->writeln("  Possible offload time $value (JSONL only)", self::DETAIL);
+            }
+        }
+        foreach ($entry['changes'] as $md5 => $patch) {
+            if (isset($patch['time'])) {
+                $time = gmdate('Y-m-d\TH:i:s\Z', $patch['time']);
+                $output->writeln("  Offload time $time (added to TSV for file MD5 $md5)", self::DETAIL);
+            }
+        }
+
+        $image = $entry['image'] ?? null;
+        if (isset($image['note'])) {
+            $output->writeln('  Could not calculate image checksum. ' . $image['note'], self::DETAIL);
+        } elseif (isset($image['tiff_image_md5_v1'])) {
+            $md5 = $image['md5'];
+            if ($unmatchedFile) {
+                $result = "JSONL only, file MD5 $md5 differs from previous uploads";
+            } elseif (isset($entry['changes'][$md5]['image'])) {
+                $result = 'saved in JSONL and added to TSV';
+            } else {
+                $result = 'saved in JSONL, TSV already has a checksum';
+            }
+            $output->writeln("  Image checksum {$image['tiff_image_md5_v1']} ($result)", self::DETAIL);
+        }
     }
 
     private function currentFields(array $raw, array $names): array

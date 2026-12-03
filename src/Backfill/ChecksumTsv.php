@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Backfill;
 
+use App\Entity\FileChecksum;
 use RuntimeException;
 use Symfony\Component\DependencyInjection\Attribute\Exclude;
 
@@ -14,8 +15,8 @@ final class ChecksumTsv
     private const HEADER = "file_checksum\tresource_id\ttiff_image_md5_v1\tuploaded_at\tfile_state\tsource_file_modified";
     private array $groups = [];
     private array $changes = [];
-    private array $completed = [];
-    private array $failed = [];
+    private array $pending = [];
+    private int $total;
     private $journal;
     private $source;
     private string $fingerprint;
@@ -39,14 +40,19 @@ final class ChecksumTsv
                 throw new RuntimeException('Invalid or duplicate checksum row in the input TSV.');
             }
             $seen[$row[0]] = true;
-            $this->groups[(int) $row[1]][$row[0]] = $line;
+            [$md5, $id, $image, $time, $state] = $row;
+            $this->groups[(int) $id][$md5] = $line;
+            if ($state !== FileChecksum::REPLACEMENT && ($image === 'NULL' || $time === 'NULL')) {
+                $this->pending[(int) $id] = true;
+            }
         }
         $this->fingerprint = hash_final($hash);
         if (!feof($this->source)) {
             throw new RuntimeException('Could not read the whole input TSV.');
         }
         unset($seen);
-        ksort($this->groups, SORT_NUMERIC);
+        ksort($this->pending, SORT_NUMERIC);
+        $this->total = count($this->pending);
         if (!is_dir($directory) && !mkdir($directory, 0700, true) && !is_dir($directory)) {
             throw new RuntimeException('Could not create the result directory.');
         }
@@ -96,17 +102,24 @@ final class ChecksumTsv
         }
     }
 
+    public function totalCount(): int
+    {
+        return $this->total;
+    }
+
+    public function completedCount(): int
+    {
+        return $this->total - count($this->pending);
+    }
+
     public function remaining(?int $only): \Generator
     {
         if ($only !== null && !isset($this->groups[$only])) {
             throw new RuntimeException("Resource $only does not occur in the input TSV.");
         }
-        // Check fresh resources first, then retry failures in least-recently-attempted order.
-        $ids = $only === null
-            ? array_merge(array_keys(array_diff_key($this->groups, $this->completed, $this->failed)), array_keys($this->failed))
-            : [$only];
+        $ids = $only === null ? array_keys($this->pending) : [$only];
         foreach ($ids as $id) {
-            if (isset($this->completed[$id])) {
+            if (!isset($this->pending[$id])) {
                 continue;
             }
             $rows = [];
@@ -142,11 +155,10 @@ final class ChecksumTsv
         if (!isset($this->groups[$id])) {
             throw new RuntimeException('Unexpected resource in the progress journal.');
         }
-        unset($this->failed[$id]);
+        unset($this->pending[$id]);
         if (isset($entry['retry'])) {
-            $this->failed[$id] = true;
-        } else {
-            $this->completed[$id] = true;
+            // Retry failures after the other resources, in least-recently-attempted order.
+            $this->pending[$id] = true;
         }
         foreach ($entry['changes'] ?? [] as $md5 => $values) {
             if (!isset($this->groups[$id][$md5])
