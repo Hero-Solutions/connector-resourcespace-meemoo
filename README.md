@@ -88,6 +88,21 @@ Metadata-only updates fail closed when an existing nested meemoo key would disap
 
 ## Usage
 
+### One-off recovery of historical offload data
+
+Put the six-column `file_checksums_aangevuld.tsv` on the connector server. From the project directory, run:
+
+```bash
+php bin/console app:backfill-offload-metadata ~/file_checksums_aangevuld.tsv ~/meemoo-backfill --limit=25
+```
+
+This checks up to 25 resources. Repeat with the same input and directory to resume, or omit `--limit=25` to process everything remaining. Use `--resource-id=74407` to inspect one resource. The command reads ResourceSpace and writes two local files:
+
+* `file_checksums.tsv` contains all input rows in their original order, including after a limited run. Only missing upload times and TIFF image checksums can be filled.
+* `resourcespace.jsonl` contains the selected ResourceSpace fields, relevant edits, measured checksums and progress. Keep it alongside the output TSV to resume. Failed API reads and downloads are retried on a later run. A missing resource or unsupported TIFF is recorded in this file.
+
+The upload time comes from the file offload field. Older versions require evidence linking that time to their full-file MD5. Ambiguous edits remain available in the journal. Only TIFFs currently marked **Offloaded but keep original** are downloaded, one at a time. The command uses the connector's regular image checksum and removes each temporary TIFF. If its full-file MD5 differs from every eligible row, both measured checksums are saved in the journal for review. No database migration or import is part of this command. It runs independently of the scheduled offload.
+
 To test the meemoo metadata model, run the following command:
 ```
 php bin/console app:test-metadata
