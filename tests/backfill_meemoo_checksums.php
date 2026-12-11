@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-// Standalone tests. No Symfony kernel, config files, environment, database, sockets or HTTP client.
+// Standalone fixtures. No Symfony kernel, configuration files, database or network requests.
 require dirname(__DIR__) . '/vendor/autoload.php';
 
 use App\Backfill\ArchiveFailure;
@@ -13,9 +13,14 @@ use App\Backfill\ArchiveReport;
 use App\Backfill\ArchiveSnapshot;
 use App\Backfill\ArchiveSource;
 use App\Backfill\MeemooArchiveSource;
+use App\Command\BackfillMeemooChecksumsCommand;
+use App\ResourceSpace\ResourceSpace;
 use Phpoaipmh\ClientInterface;
 use Phpoaipmh\Exception\HttpException;
 use Phpoaipmh\Exception\OaipmhException;
+use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Tester\CommandTester;
+use Symfony\Component\DependencyInjection\ParameterBag\ParameterBag;
 
 function check(bool $condition, string $message): void
 {
@@ -354,6 +359,43 @@ try {
     ArchiveReport::save($filtered, $linked);
     $reviews = array_column(table("$root/links/resources.tsv"), null, 'resource_id');
     check($reviews[3]['link_error'] === 'linked_resource_id_mismatch' && $reviews[3]['review'] === '1', 'Missing link error in report');
+
+    // Resume an existing command journal with the connector's collection field and its list of values.
+    $collections = ['key' => 'collection_field', 'values' => ['fixture', 'other']];
+    $oaiConfig = ['url' => ''] + $config;
+    $params = new ParameterBag([
+        'collections' => $collections, 'oai_pmh_api' => $oaiConfig, 'offload_status_field' => ['key' => 'status'],
+        'resourcespace_metadata_fields' => ['meemoo_asset_url' => 'asset_url'],
+        'rest_api' => ['auth_url' => '', 'metadata_edit_url' => '', 'export_url' => '', 'credentials' => []],
+        'override_certificate_authority' => false, 'ssl_certificate_authority_file' => '',
+        'resourcespace_api' => ['url' => '', 'username' => 'fixture', 'key' => 'fixture'],
+        'replacement_image_types' => [], 'all_image_types' => ['hpr'],
+        'tmp_download_folder_path' => $root, 'tmp_download_folder_url' => '',
+    ]);
+    $rs = new class($params) extends ResourceSpace {
+        public function getRawResourceFieldData($id, ?bool &$requestFailed = null): array
+        {
+            if ($id !== 1) {
+                throw new UnexpectedValueException('private fixture message');
+            }
+            $requestFailed = false;
+            return [['name' => 'asset_url', 'value' => '/data/fixture/asset-a']];
+        }
+    };
+    $fingerprint = hash('sha256', serialize([hash('sha256', $tsv), hash('sha256', $json),
+        array_values($collections), $oaiConfig, ['hpr']]));
+    $journal = new ArchiveJournal("$root/command", hash('sha256', 'linked:asset_url:' . $fingerprint));
+    $journal->record('links', 1, ['records' => [hash('sha256', "fixture\0asset-a") => $first[0]], 'error' => 'oai_http_503']);
+    unset($journal);
+
+    $command = new CommandTester(new BackfillMeemooChecksumsCommand($params, $rs));
+    $args = ['input' => $root, 'directory' => "$root/command", '--via-resourcespace' => true, '--inventory-only' => true];
+    check($command->execute($args + ['--resource-id' => '1']) === Command::SUCCESS, 'Failed to resume linked lookup: ' . $command->getDisplay());
+    check($command->execute($args + ['--resource-id' => '99']) === Command::FAILURE
+        && str_contains($command->getDisplay(), 'Requested resource is outside the input TSV.'), 'Original validation error was hidden');
+    check($command->execute($args + ['--resource-id' => '2']) === Command::FAILURE
+        && str_contains($command->getDisplay(), 'UnexpectedValueException')
+        && !str_contains($command->getDisplay(), 'private fixture message'), 'Unsafe or missing external failure diagnostic');
     echo "Archive inventory, linked lookups, scope, resume, export and comparison tests passed.\n";
 } finally {
     unset($j, $invalid, $reuse, $linked);
@@ -364,7 +406,7 @@ try {
         }
         rmdir($dir);
     }
-    foreach ([$out, "$root/later", "$root/invalid", "$root/links", $root] as $dir) {
+    foreach ([$out, "$root/later", "$root/invalid", "$root/links", "$root/command", $root] as $dir) {
         foreach (glob("$dir/*") as $file) {
             unlink($file);
         }

@@ -67,12 +67,13 @@ final class BackfillMeemooChecksumsCommand extends Command
             if (!$in || !is_file("$in/file_checksums.tsv") || !is_file("$in/resourcespace.jsonl") || realpath($out) === $in) {
                 throw new \RuntimeException('Supply the ResourceSpace backfill directory and a separate results directory.');
             }
-            $collections = array_values($this->params->get('collections'));
+            $collections = $this->params->get('collections');
             $config = $this->params->get('oai_pmh_api');
             $status = $this->params->get('offload_status_field');
             $linked = $input->getOption('via-resourcespace');
+            // Preserve the fingerprint used by existing progress journals.
             $fingerprint = hash('sha256', serialize([hash_file('sha256', "$in/file_checksums.tsv"),
-                hash_file('sha256', "$in/resourcespace.jsonl"), $collections, $config, $this->params->get('all_image_types')]));
+                hash_file('sha256', "$in/resourcespace.jsonl"), array_values($collections), $config, $this->params->get('all_image_types')]));
             if ($linked) {
                 $linkField = $this->params->get('resourcespace_metadata_fields')['meemoo_asset_url'];
                 $fingerprint = hash('sha256', 'linked:' . $linkField . ':' . $fingerprint);
@@ -96,7 +97,7 @@ final class BackfillMeemooChecksumsCommand extends Command
                 }
                 $inventory = new ArchiveInventory($config, $out, $journal->cutoff, $log, $snapshot);
                 $clients = [];
-                foreach ($collections as $collection) {
+                foreach ($collections['values'] as $collection) {
                     $options = [CURLOPT_CONNECTTIMEOUT => 15, CURLOPT_TIMEOUT => 120];
                     if ($ca !== null) {
                         $options[CURLOPT_CAINFO] = $ca;
@@ -171,8 +172,9 @@ final class BackfillMeemooChecksumsCommand extends Command
             return $summary['resources_for_review'] ? Command::FAILURE : Command::SUCCESS;
         } catch (\Throwable $e) {
             // Untrusted exception messages can contain signed links, API response bodies or authentication details.
-            $message = $e instanceof ArchiveFailure || get_class($e) === \RuntimeException
-                ? $e->getMessage() : 'Archive check interrupted (' . $e::class . ', code ' . (int) $e->getCode() . ').';
+            $message = $e instanceof ArchiveFailure || $e::class === \RuntimeException::class
+                ? $e->getMessage() : sprintf('Archive check interrupted (%s, code %d, %s:%d).',
+                    $e::class, (int) $e->getCode(), basename($e->getFile()), $e->getLine());
             $log($message);
             return Command::FAILURE;
         } finally {
