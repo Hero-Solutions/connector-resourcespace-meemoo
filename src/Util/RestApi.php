@@ -19,7 +19,7 @@ class RestApi
     private array $tokens = [];
     private array $tokenExpiresAt = [];
 
-    public function __construct(ParameterBagInterface $params)
+    public function __construct(ParameterBagInterface $params, private readonly ?int $timeoutSeconds = null)
     {
         $restApi = $params->get('rest_api');
         $this->authUrl = $restApi['auth_url'];
@@ -130,6 +130,7 @@ class RestApi
         $jsonQuery = json_encode(array("Records" => array(array("RecordId" => $id))));
 
         $ch = curl_init();
+        $this->applyTimeout($ch);
         if ($this->overrideCertificateAuthorityFile) {
             curl_setopt($ch,CURLOPT_CAINFO, $this->sslCertificateAuthorityFile);
             curl_setopt($ch,CURLOPT_CAPATH, $this->sslCertificateAuthorityFile);
@@ -173,6 +174,7 @@ class RestApi
         }
 
         $ch = curl_init();
+        $this->applyTimeout($ch);
         if ($this->overrideCertificateAuthorityFile) {
             curl_setopt($ch,CURLOPT_CAINFO, $this->sslCertificateAuthorityFile);
             curl_setopt($ch,CURLOPT_CAPATH, $this->sslCertificateAuthorityFile);
@@ -203,12 +205,21 @@ class RestApi
         );
     }
 
+    private function applyTimeout(\CurlHandle $ch): void
+    {
+        if ($this->timeoutSeconds !== null) {
+            curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, min(15, $this->timeoutSeconds));
+            curl_setopt($ch, CURLOPT_TIMEOUT, $this->timeoutSeconds);
+        }
+    }
+
     private function initializeToken(string $collection): string|bool
     {
         $ch = curl_init();
         if ($ch === false) {
             return 'Failed to initialize cURL';
         }
+        $this->applyTimeout($ch);
 
         if ($this->overrideCertificateAuthorityFile) {
             curl_setopt($ch,CURLOPT_CAINFO, $this->sslCertificateAuthorityFile);

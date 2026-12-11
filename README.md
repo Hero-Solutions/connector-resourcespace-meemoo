@@ -107,6 +107,151 @@ The command saves the results in two local files.
 
 The upload time comes from the file offload field. Older versions require evidence linking that time to their full-file MD5. Ambiguous edits remain available in the journal. Only TIFFs currently marked **Offloaded but keep original** are downloaded, one at a time. The command uses the connector's regular image checksum and removes each temporary TIFF. If its full-file MD5 differs from every eligible row, both measured checksums are saved in the journal for review. No database migration or import is part of this command. It runs independently of the scheduled offload.
 
+### Measure all archived originals and compare them with ResourceSpace
+
+**Operator only.** Run these commands manually on the connector server. They create real
+meemoo export jobs and can transfer the entire linked image collection. The command
+never updates the connector database, ResourceSpace fields, archive metadata, offload
+statuses or scheduled harvest cursors. No original is deleted from either system.
+
+Keep the completed ResourceSpace backfill (`file_checksums.tsv` and `resourcespace.jsonl`)
+together. Use a separate private output directory outside the web root. The PHP CLI
+needs the same Imagick, FFI and libtiff support as the scheduled offload, plus
+`proc_open`. Each decoder runs in a separate PHP CLI process so a native TIFF crash
+affects one measurement. The example allocates up to 512 MiB to the main process.
+
+For collections that contain unrelated archive material, use `--via-resourcespace`.
+The following first check reads only the links of one resource. Run it from the
+project directory.
+
+```bash
+php -d memory_limit=512M bin/console app:backfill-meemoo-checksums \
+  ~/meemoo-backfill ~/meemoo-linked-check --via-resourcespace --resource-id=3037 -v
+```
+
+Start or resume the full check with
+
+```bash
+nohup php -d memory_limit=512M bin/console app:backfill-meemoo-checksums \
+  ~/meemoo-backfill ~/meemoo-linked-check --via-resourcespace -v \
+  >> ~/meemoo-linked-check.log 2>&1 &
+tail -f ~/meemoo-linked-check.log
+```
+
+Keep the same discovery option when resuming. In linked mode the command reads the
+meemoo asset links from each ResourceSpace ID in the input TSV. It extracts the
+collection and identifier from each connector `/data/` link, then requests that exact
+OAI-PMH record with `GetRecord`. It can handle multiple links per resource. It never
+lists entire collections in this mode. Temporary OAI failures are retried after 5
+and 20 seconds. Successful lookups are saved even when another link fails. Check
+`link_error` in `resources.tsv` for missing links, lookup failures and unvisited IDs.
+Resume to retry failures. Five consecutive connection failures pause discovery.
+
+In both modes the command requests an original export only for a completed archive
+record with an unambiguous media ID and a preservation MD5 already listed for the
+same ResourceSpace ID in the TSV. Explicit replacement receipts are excluded.
+The downloaded file MD5 must also match before a TIFF checksum can be added.
+Unmatched records for known resources appear in the report. IDs outside the input
+are ignored. Retaining the original in ResourceSpace does not exclude an upload.
+
+Older versions whose links are missing can be found through a wider inventory.
+Omitting `--via-resourcespace` reads metadata across the configured collections
+through OAI-PMH up to a fixed cutoff, even with `--resource-id`. Complete windows
+are cached and failed pagination is retried over smaller intervals. A failed wide
+inventory must be resumed before exports can begin. Use a separate results directory
+when switching discovery modes or changing the input. Pass the earlier report with
+`--reuse` to avoid downloading already verified files again.
+
+By default the comparison reuses measured ResourceSpace TIFFs from the input JSONL.
+It downloads the ResourceSpace original when the measurement is missing, including
+JPEGs and older offloads whose names still indicate an original. Recognised local
+replacement files are excluded from image comparison. Add `--refresh-rs` to remeasure
+the retained originals as well. This choice persists on resume and can be enabled
+later without repeating successful archive exports. Changed ResourceSpace fields
+during a fresh read are flagged. Each comparison applies to the versions observed
+when measured. It cannot guarantee that a later edit has left an image unchanged.
+
+Four export jobs can be prepared concurrently (`--jobs=4`). Only one local download
+is processed at a time and its temporary copy is discarded. The journal saves job IDs,
+measurements and failures. An expired job can be renewed. A stop between submitting
+a job and receiving its ID may require a new export. Restart with the same arguments
+after an interruption. Previously measured files are reused. Failed requests are
+retried on resume. Five consecutive unsuccessful archive checks stop the run.
+Use `--retry-invalid` to re-export downloads with incorrect MD5, unreadable images or
+unsupported formats. Use `--limit=25` to bound the number of archive versions attempted
+in one invocation. Existing ResourceSpace comparisons can still be refreshed.
+`--inventory-only` builds the inventory without requesting exports.
+`--report-only` rebuilds reports from saved progress after stopping the job.
+
+The output directory contains the following reports, regenerated at the end of a run.
+
+| File | Contents |
+| --- | --- |
+| `meemoo.jsonl` | Portable report with the available archive metadata, full measurements and comparison evidence for each linked archive version. Unprocessed versions have a null measurement. |
+| `resources.tsv` | One line per resource. Filter on `review=1` for differences, missing versions, errors and other unresolved cases. `mixed_versions` means at least one archived image matches and another differs. |
+| `comparison.tsv` | One line per linked archive version, with asset and media IDs, expected and measured file MD5, image digests, receipt checks and ResourceSpace comparison. `rs_source` distinguishes a previous snapshot from a fresh download. |
+| `unverified_receipts.tsv` | Input rows without a verified archive version. Known and possible local replacements are labelled separately. |
+| `file_checksums.tsv` | Copy of the six-column input in its original order. Only missing TIFF image checksums with an exact resource ID, receipt MD5, OAI preservation MD5 and downloaded MD5 match are filled. Existing values and timestamps are preserved. |
+| `progress.jsonl`, `inventory.jsonl`, inventory folders | Keep these private files together to resume. |
+
+A TIFF checksum always comes from the downloaded archive bytes, including when
+ResourceSpace now contains a different image. JPEGs have a separate comparison digest
+and never populate the TIFF column. A different whole-file MD5 can still give
+`same_image`. A missing or unreadable comparison remains unresolved. No automatic
+import or deletion follows this report. Review differences and merge verified additions
+by resource ID and file MD5 without overwriting newer receipts. A full run returns
+a nonzero exit code if resources need review. Limited runs include unprocessed rows
+in their reports.
+
+#### Reusing a measurement
+
+The command saves each completed measurement in `progress.jsonl`. The combined
+`meemoo.jsonl` report is rebuilt from that journal and the inventory. After an
+interruption, resume normally or use `--report-only` to rebuild the report without
+requesting exports. Keep the input and output directories for normal resumption.
+One interrupted download may need to be repeated.
+
+Each detailed record includes the resource, collection, asset and media identifiers,
+archive status, OAI datestamp and available text fields and attributes with their XML
+paths. These can include original filenames, dates and preservation metadata. An
+OAI change date or HTTP Last-Modified value alone cannot establish an upload time.
+The report also includes the matching input receipt, ResourceSpace fields, comparison
+source, measured checksums and verification outcome.
+
+New measurements include file size, MD5, SHA-256, measurement time, decoder versions,
+selected response headers, export job information and the ordered inputs to the image
+checksum. For TIFF v1, `measurement.pages` is exactly the array hashed by
+`TiffImageChecksum::digest()`. Each page includes its pixel SHA-256, dimensions,
+depth, colour space, channels, orientation and ICC digest. JPEG measurements retain
+the named components of the separate JPEG digest. Additional metadata is best effort.
+Where available, it includes resolution, compression, profile sizes and SHA-256,
+and readable XMP, IPTC, EXIF and TIFF fields. Links, binary payloads, oversized text
+fields and sensitive fields are filtered. Keep the files private. The report can
+contain descriptive, rights and personal data. Allow space for metadata in the
+inventory, journal and combined report.
+
+For a new inventory or changed input TSV, supply a trusted earlier report to a new
+output directory. The command checks the collection, resource, asset, media and
+preservation MD5 and recomputes the image digest from the saved components before
+reusing a verified measurement. Comparisons and receipt checks run again. For example,
+the operator can run
+
+```bash
+php -d memory_limit=512M bin/console app:backfill-meemoo-checksums \
+  ~/meemoo-backfill ~/meemoo-archive-check-next \
+  --reuse "$HOME/meemoo-linked-check/meemoo.jsonl" -v
+```
+
+Already completed measurements in the same directory are reused automatically.
+Older runs that saved only the final hashes cannot supply the extra detail retroactively.
+Actual pixels and the original file are discarded. A new pixel algorithm, an omitted
+metadata field or visual inspection can still require a new download.
+
+The isolated inventory, export queue and report tests run with
+`php tests/backfill_meemoo_checksums.php`.
+
+### Metadata model test
+
 To test the meemoo metadata model, run the following command:
 ```
 php bin/console app:test-metadata

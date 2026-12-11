@@ -26,6 +26,17 @@ final class TiffImageChecksum
      */
     public static function calculate(string $localFile): string
     {
+        return self::digest(self::pages($localFile));
+    }
+
+    public static function digest(array $pages): string
+    {
+        return md5(json_encode($pages, JSON_THROW_ON_ERROR));
+    }
+
+    /** Exact ordered v1 inputs, including the per-page pixel SHA-256. No pixels are retained. */
+    public static function pages(string $localFile): array
+    {
         self::checkRequirements();
         $reader = TiffPixelReader::open($localFile);
         $pages = [];
@@ -47,7 +58,7 @@ final class TiffImageChecksum
         } finally {
             $reader->close();
         }
-        return md5(json_encode($pages, JSON_THROW_ON_ERROR));
+        return $pages;
     }
 
     private static function properties(Imagick $page, bool $decoded): array
