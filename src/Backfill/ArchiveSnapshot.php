@@ -95,7 +95,7 @@ final class ArchiveSnapshot
         }
     }
 
-    /** Require the same historical receipt before an export, a cached measurement or a TSV update. */
+    /** A verified association always needs the historical receipt for this resource. */
     public function issue(array $asset): string
     {
         $row = $this->rows[$asset['md5'] ?? ''] ?? null;
@@ -108,6 +108,12 @@ final class ArchiveSnapshot
             $row[4] === 'replacement' => 'replacement_conflict',
             default => '',
         };
+    }
+
+    public function canMeasure(array $asset, bool $measureUnmatched): bool
+    {
+        $issue = $this->issue($asset);
+        return $issue === '' || ($measureUnmatched && in_array($issue, ['unknown_checksum', 'missing_preservation_md5'], true));
     }
 
     /** Keep the original key stable when adding descriptive metadata or harvesting again. */

@@ -36,6 +36,7 @@ final class BackfillMeemooChecksumsCommand extends Command
         $this->addArgument('input', InputArgument::REQUIRED, 'Directory containing file_checksums.tsv and resourcespace.jsonl')
             ->addArgument('directory', InputArgument::REQUIRED, 'Separate private results directory. Reuse it to resume.')
             ->addOption('via-resourcespace', null, InputOption::VALUE_NONE, 'Look up only archive records linked from the input resources, without listing whole collections')
+            ->addOption('measure-unmatched', null, InputOption::VALUE_NONE, 'With --via-resourcespace, also measure confirmed linked versions whose preservation MD5 is missing or unknown, for manual review')
             ->addOption('inventory-only', null, InputOption::VALUE_NONE, 'Build the OAI inventory without requesting exports')
             ->addOption('report-only', null, InputOption::VALUE_NONE, 'Rebuild reports from the saved inventory and journal')
             ->addOption('reuse', null, InputOption::VALUE_REQUIRED, 'Reuse verified measurements from an earlier trusted meemoo.jsonl report')
@@ -48,6 +49,12 @@ final class BackfillMeemooChecksumsCommand extends Command
 
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
+        $linked = $input->getOption('via-resourcespace');
+        $measureUnmatched = $input->getOption('measure-unmatched');
+        if ($measureUnmatched && !$linked) {
+            $output->writeln('--measure-unmatched requires --via-resourcespace.');
+            return Command::INVALID;
+        }
         foreach (['limit', 'resource-id', 'jobs'] as $name) {
             $value = $input->getOption($name);
             if ($value !== null && (!ctype_digit((string) $value) || (int) $value < 1)) {
@@ -70,7 +77,6 @@ final class BackfillMeemooChecksumsCommand extends Command
             $collections = $this->params->get('collections');
             $config = $this->params->get('oai_pmh_api');
             $status = $this->params->get('offload_status_field');
-            $linked = $input->getOption('via-resourcespace');
             // Preserve the fingerprint used by existing progress journals.
             $fingerprint = hash('sha256', serialize([hash_file('sha256', "$in/file_checksums.tsv"),
                 hash_file('sha256', "$in/resourcespace.jsonl"), array_values($collections), $config, $this->params->get('all_image_types')]));
@@ -132,7 +138,7 @@ final class BackfillMeemooChecksumsCommand extends Command
             foreach ($journal->fields as $id => $fields) {
                 $snapshot->setCurrent($id, $fields);
             }
-            $eligible = count(array_filter($snapshot->assets, static fn ($asset) => $snapshot->issue($asset) === ''));
+            $eligible = count(array_filter($snapshot->assets, static fn ($asset) => $snapshot->canMeasure($asset, $measureUnmatched)));
             $log(count($snapshot->assets) . " archive versions for input resources, $eligible eligible for export.");
             if ($input->getOption('reuse') !== null) {
                 $log($journal->reuse($input->getOption('reuse'), $snapshot) . ' verified archive measurements reused.');
@@ -142,7 +148,7 @@ final class BackfillMeemooChecksumsCommand extends Command
                     MeemooArchiveSource::checkWorker();
                     $queue = new ArchiveQueue($snapshot, $journal, $source, $log);
                     $queue->run((int) $input->getOption('jobs'), (int) ($input->getOption('limit') ?? PHP_INT_MAX),
-                        $only, $input->getOption('retry-invalid'));
+                        $only, $input->getOption('retry-invalid'), $measureUnmatched);
                 }
             } finally {
                 $summary = ArchiveReport::save($snapshot, $journal, $only);

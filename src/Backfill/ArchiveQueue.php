@@ -22,13 +22,13 @@ final class ArchiveQueue
         private readonly int $pollSeconds = 15,
     ) {}
 
-    public function run(int $parallel, int $limit, ?int $only, bool $retryInvalid): void
+    public function run(int $parallel, int $limit, ?int $only, bool $retryInvalid, bool $measureUnmatched = false): void
     {
         $journal = $this->journal;
         $pending = $new = $retry = [];
         foreach ($this->snapshot->assets as $key => $asset) {
             $id = $asset['id'];
-            if (($only !== null && $only !== $id) || $this->snapshot->issue($asset) !== '') {
+            if (($only !== null && $only !== $id) || !$this->snapshot->canMeasure($asset, $measureUnmatched)) {
                 continue;
             }
             if (isset($journal->jobs[$key]) && !isset($journal->errors[$key])) {
@@ -111,11 +111,14 @@ final class ArchiveQueue
                         $this->failures = 0;
                     }
                     $this->checkOriginal($id);
-                    $comparison = ArchiveReport::compare($this->snapshot, $journal, $id, $result,
-                        $problem === '' && $asset['md5'] !== null);
-                    if ($problem !== '' || $asset['md5'] === null
-                        || !in_array($comparison, ['same_file', 'same_image', 'not_retained'], true)) {
+                    $receiptIssue = $this->snapshot->issue($asset);
+                    $verified = $problem === '' && $receiptIssue === '';
+                    $comparison = ArchiveReport::compare($this->snapshot, $journal, $id, $result, $verified);
+                    if (!$verified || !in_array($comparison, ['same_file', 'same_image', 'not_retained'], true)) {
                         $this->hadProblems = true;
+                    }
+                    if ($receiptIssue !== '') {
+                        ($this->log)("$label measurement saved for manual review ($receiptIssue).");
                     }
                     ($this->log)("$label $comparison ({$result['kind']}, {$result['bytes']} bytes)", $comparison === 'different_image');
                 } catch (ArchiveFailure $e) {

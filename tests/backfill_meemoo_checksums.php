@@ -131,14 +131,14 @@ final class FixtureExports implements ArchiveSource
     public function download(string $url): array
     {
         $name = substr($url, strlen('fixture-secret-'));
-        if ($name === 'c' || $name === 'e') {
+        if (in_array($name, ['c', 'e', 'unknown'], true)) {
             return self::measured($name);
         }
         return [
             'kind' => $name === 'e' ? 'jpeg' : 'tiff',
             'md5' => md5($name === 'd' && !$this->fixed ? 'wrong' : $name),
             'image' => match ($name) {
-                'a' => md5('pixels'), 'e' => hash('sha256', 'jpeg'), default => md5("pixels-$name"),
+                'a', 'missing' => md5('pixels'), default => md5("pixels-$name"),
             },
             'bytes' => 42,
         ];
@@ -230,6 +230,10 @@ try {
     check(!isset($versions['outside']) && !array_intersect(['outside', 'g', 'h', 'i'], $api->requests), 'Unrelated, mismatched or unconfirmed record exported');
     check($versions['a']['comparison'] === 'same_image' && $versions['b']['comparison'] === 'different_image', 'Multiple versions collapsed or incorrectly compared');
     check($versions['d']['verification'] === 'archive_md5_mismatch', 'Bad download accepted');
+    $manual = array_column(table("$out/review_candidates.tsv"), null, 'media');
+    check($manual['d']['preservation_md5'] === md5('d') && $manual['d']['download_md5'] === md5('wrong')
+        && $manual['d']['archive_image'] === md5('pixels-d') && $manual['d']['candidate_file_md5s'] === md5('d')
+        && $manual['d']['decision'] === '', 'Missing evidence for a mismatch found after download');
     check($versions['e']['comparison'] === 'rs_unexpected_file_type', 'ResourceSpace failure not reported');
     check($versions['f']['receipt'] === 'existing_checksum_conflict', 'Existing hash conflict hidden');
     check($versions['g']['receipt'] === 'other_resource' && $versions['h']['receipt'] === 'other_resource', 'Cross-resource association');
@@ -350,7 +354,13 @@ try {
         $filtered->add($row);
     }
     $filtered->add(array_replace($first[0], ['md5' => null, 'media' => 'missing']));
-    $filtered->add(array_replace($first[0], ['md5' => md5('unrelated'), 'media' => 'unknown']));
+    $filtered->add(array_replace($first[0], ['md5' => md5('unknown'), 'media' => 'unknown']));
+    $filtered->add(array_replace($first[0], ['md5' => md5('unrelated'), 'media' => 'wrong-archive-md5']));
+    $filtered->add(array_replace($first[0], ['id' => 2, 'md5' => null, 'media' => 'archive-with-preview-in-rs']));
+    $filtered->add(array_replace($first[0], ['md5' => md5('c'), 'media' => 'other-resource']));
+    foreach (['ambiguous_resource', 'archive_not_confirmed', 'missing_or_ambiguous_media'] as $issue) {
+        $filtered->add(array_replace($first[0], ['md5' => null, 'issue' => $issue, 'media' => $issue]));
+    }
     $filtered->add(array_replace($first[0], ['id' => 99, 'media' => 'outside']));
     $onlyKnown = new FixtureExports();
     $onlyKnown->interrupt = $onlyKnown->expired = false;
@@ -359,6 +369,40 @@ try {
     ArchiveReport::save($filtered, $linked);
     $reviews = array_column(table("$root/links/resources.tsv"), null, 'resource_id');
     check($reviews[3]['link_error'] === 'linked_resource_id_mismatch' && $reviews[3]['review'] === '1', 'Missing link error in report');
+
+    $automaticTsv = file_get_contents("$root/links/file_checksums.tsv");
+    $measurements = new ArchiveQueue($filtered, $linked, $onlyKnown, $log, 0);
+    $measurements->run(2, 100, null, false, true);
+    $requests = ['a', 'b', 'c', 'missing', 'unknown', 'wrong-archive-md5', 'archive-with-preview-in-rs'];
+    check($onlyKnown->requests === $requests && $measurements->hadProblems, 'Manual measurement scope or failure status incorrect');
+    ArchiveReport::save($filtered, $linked);
+    check(file_get_contents("$root/links/file_checksums.tsv") === $automaticTsv, 'Manual evidence changed automatic receipt checksums');
+    $manual = array_column(table("$root/links/review_candidates.tsv"), null, 'media');
+    check($manual['missing']['verification'] === 'missing_preservation_md5' && $manual['missing']['measured_comparison'] === 'same_image'
+        && $manual['unknown']['verification'] === 'unknown_checksum' && $manual['unknown']['download_check'] === 'matches_preservation_md5'
+        && $manual['wrong-archive-md5']['verification'] === 'unknown_checksum' && $manual['wrong-archive-md5']['download_check'] === 'archive_md5_mismatch',
+        'Lost the distinction between historical association, download integrity and pixel comparison');
+    check($manual['unknown']['candidate_file_md5s'] === md5('a') . ',' . md5('b') && $manual['unknown']['chosen_file_md5'] === ''
+        && $manual['unknown']['download_sha256'] === hash('sha256', 'unknown'), 'Manual review should present each candidate without selecting one');
+    $preview = $manual['archive-with-preview-in-rs'];
+    check($preview['measured_comparison'] === 'not_retained' && $preview['rs_image'] === ''
+        && $preview['archive_image'] === md5('pixels-archive-with-preview-in-rs') && $preview['candidate_file_md5s'] === md5('c')
+        && !$onlyKnown->reads, 'A local preview blocked the archive measurement or was used as the missing original');
+    foreach (ArchiveJournal::lines("$root/links/meemoo.jsonl") as $item) {
+        $evidence[$item['archive']['media']] = $item;
+    }
+    $unknown = $evidence['unknown'];
+    check($unknown['input_receipt'] === null && array_column($unknown['candidate_receipts'], 'file_checksum') === [md5('a'), md5('b')]
+        && $unknown['measurement']['pages'] === FixtureExports::measured('unknown')['pages']
+        && $unknown['measurement']['image'] === $manual['unknown']['archive_image']
+        && $evidence['missing']['comparison'] === 'archive_unverified', 'Incomplete review evidence or false verification');
+    unset($measurements, $linked);
+    $linked = new ArchiveJournal("$root/links", 'links');
+    file_put_contents("$root/links/review_decisions.tsv", "operator's saved selection\n");
+    (new ArchiveQueue($filtered, $linked, $onlyKnown, $log, 0))->run(2, 100, null, false, true);
+    ArchiveReport::save($filtered, $linked);
+    check($onlyKnown->requests === $requests && file_get_contents("$root/links/review_decisions.tsv") === "operator's saved selection\n",
+        'Resuming a review repeated an export or changed the operator worksheet');
 
     // Resume an existing command journal with the connector's collection field and its list of values.
     $collections = ['key' => 'collection_field', 'values' => ['fixture', 'other']];
@@ -390,6 +434,8 @@ try {
 
     $command = new CommandTester(new BackfillMeemooChecksumsCommand($params, $rs));
     $args = ['input' => $root, 'directory' => "$root/command", '--via-resourcespace' => true, '--inventory-only' => true];
+    check($command->execute(array_replace($args, ['--via-resourcespace' => false, '--measure-unmatched' => true])) === Command::INVALID,
+        'Manual measurement must require explicit ResourceSpace links');
     check($command->execute($args + ['--resource-id' => '1']) === Command::SUCCESS, 'Failed to resume linked lookup: ' . $command->getDisplay());
     check($command->execute($args + ['--resource-id' => '99']) === Command::FAILURE
         && str_contains($command->getDisplay(), 'Requested resource is outside the input TSV.'), 'Original validation error was hidden');

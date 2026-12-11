@@ -9,6 +9,8 @@ use Symfony\Component\DependencyInjection\Attribute\Exclude;
 #[Exclude]
 final class ArchiveReport
 {
+    private const RECEIPT_COLUMNS = ['file_checksum', 'resource_id', 'tiff_image_md5_v1', 'uploaded_at', 'file_state', 'source_file_modified'];
+
     public static function invalidDownload(array $asset, array $result): string
     {
         return match (true) {
@@ -24,17 +26,25 @@ final class ArchiveReport
 
     public static function compare(ArchiveSnapshot $s, ArchiveJournal $j, int $id, ?array $download, bool $verified): string
     {
+        if (!$verified && $s->kept($id)) {
+            return 'archive_unverified';
+        }
+        return self::compareMeasurements($s, $j, $id, $download);
+    }
+
+    private static function compareMeasurements(ArchiveSnapshot $s, ArchiveJournal $j, int $id, ?array $download): string
+    {
         if (!$s->kept($id)) {
             return isset($s->replacements[$id]) ? 'not_retained' : ($j->errors["rs-$id"] ?? 'unknown_rs_status');
         }
         $rs = $s->original($id, $j);
-        if (!$verified || !$download) {
+        if (!$download) {
             return 'archive_unverified';
         }
         if (!$rs) {
             return $j->errors["rs-$id"] ?? 'rs_unavailable';
         }
-        if ($rs['md5'] === $download['md5']) {
+        if ($rs['md5'] === $download['md5'] && $download['image'] !== null) {
             return $rs['image'] === $download['image'] ? 'same_file' : 'measurement_conflict';
         }
         if ($rs['image'] === null || $download['image'] === null || $rs['kind'] !== $download['kind']) {
@@ -49,21 +59,43 @@ final class ArchiveReport
         ArchiveJournal::put($file, implode("\t", $clean) . "\n");
     }
 
+    private static function inputReceipt(array $row): array
+    {
+        return array_combine(self::RECEIPT_COLUMNS, array_map(static fn ($v) => $v === 'NULL' ? null : $v, $row));
+    }
+
+    private static function replacementHint(ArchiveSnapshot $s, array $row): ?string
+    {
+        [$md5, $id, , , $state] = $row;
+        return match (true) {
+            $state === 'replacement' => 'local_replacement',
+            $state === 'NULL' && isset($s->replacements[$id]) && ($s->resources[$id]['md5'] ?? null) === $md5 => 'possible_replacement',
+            default => null,
+        };
+    }
+
     /** Report every archive version and every input resource, even on a limited or interrupted run. */
     public static function save(ArchiveSnapshot $s, ArchiveJournal $j, ?int $only = null): array
     {
-        $paths = ['comparison.tsv', 'resources.tsv', 'unverified_receipts.tsv', 'file_checksums.tsv', 'meemoo.jsonl'];
+        $paths = ['comparison.tsv', 'resources.tsv', 'unverified_receipts.tsv', 'file_checksums.tsv', 'meemoo.jsonl', 'review_candidates.tsv'];
         $files = [];
+        $receiptHashesById = [];
+        foreach ($s->rows as $hash => $row) {
+            $receiptHashesById[(int) $row[1]][] = $hash;
+        }
         $summary = $counts = $patch = $conflicts = $covered = [];
         $verifiedCount = $review = $bytes = $unverified = $previews = 0;
         try {
             foreach ($paths as $path) {
                 $files[] = ArchiveJournal::open("$j->dir/$path.part", 'wb');
             }
-            [$versions, $resources, $missing, $tsv, $details] = $files;
+            [$versions, $resources, $missing, $tsv, $details, $manual] = $files;
             self::line($versions, ['resource_id', 'collection', 'asset', 'media', 'preservation_md5', 'download_md5',
                 'format', 'archive_image', 'verification', 'receipt', 'rs_source', 'rs_file_md5', 'rs_image',
-                'comparison', 'rs_metadata_md5', 'rs_filename', 'bytes']);
+                'comparison', 'rs_metadata_md5', 'rs_filename', 'bytes', 'download_check', 'measured_comparison']);
+            self::line($manual, ['resource_id', 'collection', 'asset', 'media', 'preservation_md5', 'download_md5', 'download_sha256',
+                'format', 'archive_image', 'rs_image', 'measured_comparison', 'verification', 'download_check', 'receipt',
+                'candidate_file_md5s', 'chosen_file_md5', 'decision', 'note']);
             foreach ($s->versions() as $key => $asset) {
                 $id = $asset['id'];
                 $md5 = $asset['md5'];
@@ -71,17 +103,26 @@ final class ArchiveReport
                 $rs = $s->original($id, $j);
                 $source = isset($j->originals[$id]) ? 'download' : (isset($s->cached[$id]) ? 'snapshot' : '');
                 $bytes += $download['bytes'] ?? 0;
-                $verification = $s->issue($asset) ?: ($j->errors[$key] ?? '');
-                if ($verification === '') {
-                    if (!$download) {
-                        $verification = isset($j->jobs[$key]) ? 'export_pending' : 'not_downloaded';
-                    } else {
-                        $verification = self::invalidDownload($asset, $download) ?: ($md5 === null ? 'missing_preservation_md5' : 'verified');
+                $exportError = $j->errors[$key] ?? null;
+                if ($download === null) {
+                    $downloadCheck = $exportError ?? (isset($j->jobs[$key]) ? 'export_pending' : 'not_downloaded');
+                } else {
+                    $downloadCheck = self::invalidDownload($asset, $download);
+                    if ($downloadCheck === '') {
+                        $downloadCheck = $md5 === null ? 'missing_preservation_md5' : 'matches_preservation_md5';
                     }
+                }
+                $verification = $s->issue($asset) ?: ($exportError ?? $downloadCheck);
+                if ($verification === 'matches_preservation_md5') {
+                    $verification = 'verified';
                 }
                 $verified = $verification === 'verified';
                 $verifiedCount += (int) $verified;
                 $comparison = self::compare($s, $j, $id, $download, $verified);
+                $measuredComparison = $download === null ? null : $comparison;
+                if ($measuredComparison === 'archive_unverified') {
+                    $measuredComparison = self::compareMeasurements($s, $j, $id, $download);
+                }
                 $row = $s->rows[$md5 ?? ''] ?? null;
                 $receipt = match (true) {
                     !$row => 'unknown_checksum',
@@ -118,10 +159,8 @@ final class ArchiveReport
                     'inventory_cutoff' => $j->linked ? null : gmdate('Y-m-d\TH:i:s\Z', $j->cutoff),
                     'archive' => $asset, 'measurement' => $j->detail('result', $key),
                     'verification' => $verification, 'receipt' => $receipt,
-                    'input_receipt' => $row && (int) $row[1] === $id ? array_combine(
-                        ['file_checksum', 'resource_id', 'tiff_image_md5_v1', 'uploaded_at', 'file_state', 'source_file_modified'],
-                        array_map(static fn ($v) => $v === 'NULL' ? null : $v, $row)
-                    ) : null,
+                    'download_check' => $downloadCheck, 'export_error' => $exportError, 'measured_comparison' => $measuredComparison,
+                    'input_receipt' => $row && (int) $row[1] === $id ? self::inputReceipt($row) : null,
                     'resourcespace' => [
                         'fields' => $s->resources[$id], 'source' => $source ?: null,
                         'measurement' => $j->detail('rs', $id) ?? $rs,
@@ -130,26 +169,39 @@ final class ArchiveReport
                     ],
                     'comparison' => $comparison,
                 ];
+                if ($problem) {
+                    $candidateHashes = [];
+                    $evidence['candidate_receipts'] = [];
+                    foreach ($receiptHashesById[$id] as $hash) {
+                        $candidate = $s->rows[$hash];
+                        $hint = self::replacementHint($s, $candidate);
+                        $evidence['candidate_receipts'][] = self::inputReceipt($candidate) + ['replacement_hint' => $hint];
+                        if ($hint !== 'local_replacement') {
+                            $candidateHashes[] = $hash;
+                        }
+                    }
+                    if ($download !== null) {
+                        self::line($manual, [$id, $asset['collection'], $asset['asset'], $asset['media'], $md5, $download['md5'],
+                            $evidence['measurement']['sha256'] ?? '', $download['kind'], $download['image'], $rs['image'] ?? '',
+                            $measuredComparison, $verification, $downloadCheck, $receipt, implode(',', $candidateHashes), '', '', '']);
+                    }
+                }
                 ArchiveJournal::put($details, json_encode($evidence, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . "\n");
                 self::line($versions, [$id, $asset['collection'], $asset['asset'], $asset['media'], $md5,
                     $download['md5'] ?? '', $download['kind'] ?? '', $download['image'] ?? '', $verification, $receipt,
                     $source, $rs['md5'] ?? '', $rs['image'] ?? '', $comparison, $s->resources[$id]['md5'] ?? '',
-                    $s->resources[$id]['filename'] ?? '', $download['bytes'] ?? '']);
+                    $s->resources[$id]['filename'] ?? '', $download['bytes'] ?? '', $downloadCheck, $measuredComparison]);
             }
             $patch = array_diff_key($patch, $conflicts);
             $missingById = [];
             self::line($missing, ['resource_id', 'file_checksum', 'file_state', 'reason']);
-            self::line($tsv, ['file_checksum', 'resource_id', 'tiff_image_md5_v1', 'uploaded_at', 'file_state', 'source_file_modified']);
+            self::line($tsv, self::RECEIPT_COLUMNS);
             foreach ($s->rows as $hash => $row) {
                 if (!isset($covered[$hash]) || isset($conflicts[$hash])) {
                     $id = (int) $row[1];
                     // Some old replacements still carry the original MD5 in ResourceSpace.
                     // A filename alone can never disqualify a verified archive download.
-                    $reason = match (true) {
-                        $row[4] === 'replacement' => 'local_replacement',
-                        $row[4] === 'NULL' && isset($s->replacements[$id]) && $s->resources[$id]['md5'] === $hash => 'possible_replacement',
-                        default => 'no_verified_version',
-                    };
+                    $reason = self::replacementHint($s, $row) ?? 'no_verified_version';
                     if ($reason === 'no_verified_version') {
                         ++$unverified;
                         $missingById[$id] = ($missingById[$id] ?? 0) + 1;

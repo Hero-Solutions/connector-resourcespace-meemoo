@@ -147,12 +147,20 @@ and 20 seconds. Successful lookups are saved even when another link fails. Check
 `link_error` in `resources.tsv` for missing links, lookup failures and unvisited IDs.
 Resume to retry failures. Five consecutive connection failures pause discovery.
 
-In both modes the command requests an original export only for a completed archive
+By default the command requests an original export only for a completed archive
 record with an unambiguous media ID and a preservation MD5 already listed for the
 same ResourceSpace ID in the TSV. Explicit replacement receipts are excluded.
 The downloaded file MD5 must also match before a TIFF checksum can be added.
 Unmatched records for known resources appear in the report. IDs outside the input
 are ignored. Retaining the original in ResourceSpace does not exclude an upload.
+
+Add `--measure-unmatched` to `--via-resourcespace` to collect evidence when the
+preservation MD5 is missing or absent from the historical TSV. The ResourceSpace
+link and the completed OAI record must identify the same single resource and a
+single media ID. A checksum belonging to another resource or an explicit local
+replacement still blocks the export. The additional measurements go into the
+journal and reports. The automatic TIFF patch still requires the three matching
+file MD5s. You can add this option when resuming in the same results directory.
 
 Older versions whose links are missing can be found through a wider inventory.
 Omitting `--via-resourcespace` reads metadata across the configured collections
@@ -189,7 +197,8 @@ The output directory contains the following reports, regenerated at the end of a
 | --- | --- |
 | `meemoo.jsonl` | Portable report with the available archive metadata, full measurements and comparison evidence for each linked archive version. Unprocessed versions have a null measurement. |
 | `resources.tsv` | One line per resource. Filter on `review=1` for differences, missing versions, errors and other unresolved cases. `mixed_versions` means at least one archived image matches and another differs. |
-| `comparison.tsv` | One line per linked archive version, with asset and media IDs, expected and measured file MD5, image digests, receipt checks and ResourceSpace comparison. `rs_source` distinguishes a previous snapshot from a fresh download. |
+| `comparison.tsv` | One line per linked archive version with asset and media IDs, expected and measured file MD5, image digests and receipt checks. `download_check` compares the download with the archive record. `measured_comparison` compares the measured images wherever both are available, even when the historical association is unresolved. |
+| `review_candidates.tsv` | Measured versions requiring review, with the archive identifiers, file and image hashes, checks and possible historical upload MD5s for the same resource. |
 | `unverified_receipts.tsv` | Input rows without a verified archive version. Known and possible local replacements are labelled separately. |
 | `file_checksums.tsv` | Copy of the six-column input in its original order. Only missing TIFF image checksums with an exact resource ID, receipt MD5, OAI preservation MD5 and downloaded MD5 match are filled. Existing values and timestamps are preserved. |
 | `progress.jsonl`, `inventory.jsonl`, inventory folders | Keep these private files together to resume. |
@@ -202,6 +211,26 @@ import or deletion follows this report. Review differences and merge verified ad
 by resource ID and file MD5 without overwriting newer receipts. A full run returns
 a nonzero exit code if resources need review. Limited runs include unprocessed rows
 in their reports.
+
+#### Recording a manual decision
+
+After a run, copy the header and relevant rows from `review_candidates.tsv` into
+your own `review_decisions.tsv`. Examine the corresponding `meemoo.jsonl` record.
+It includes the original OAI fields, measured bytes and image digests, available
+page and embedded metadata, and the historical rows under `candidate_receipts`.
+These rows include the stored image checksum, timestamps and any replacement hint.
+The worksheet lists the candidate file MD5s for the same resource and excludes
+explicitly marked local replacements. Use the other evidence to identify the
+archived upload when a row is marked `possible_replacement`.
+
+In your copy, enter the selected historical MD5 in `chosen_file_md5`, your
+decision (for example `approved` or `rejected`) and a short reason in `note`.
+The archive IDs and measured hashes on that row identify the version you reviewed.
+Keep this copy for the separate import review. Reruns regenerate
+`review_candidates.tsv` and leave your decisions file alone. Automatic verification
+and `file_checksums.tsv` continue to reflect exact matches. If only a ResourceSpace
+preview survives, the archive image hash identifies the downloaded image. Establishing
+equivalence to the historical original requires independent evidence.
 
 #### Reusing a measurement
 
